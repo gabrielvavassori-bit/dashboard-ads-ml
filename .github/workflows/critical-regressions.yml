@@ -32,3 +32,4 @@ jobs:
           test_online_periods.OnlinePeriodTests.test_never_sold_listing_requires_active_status_and_creation_coverage
           test_integrations.HTTPRouteTests.test_sales_intelligence_integrity_block_hides_online_recommendations
           test_antiregression_hook.AntiregressionStopHookTests
+          test_offline_import.py

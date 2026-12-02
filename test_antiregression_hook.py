@@ -42,7 +42,11 @@ class AntiregressionStopHookTests(unittest.TestCase):
         self.temp.cleanup()
 
     def _git(self, *args: str) -> None:
-        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        # Temporary repositories must not inherit host-injected Git config pairs.
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_CONFIG_")}
+        result = subprocess.run(["git", *args], cwd=self.repo, capture_output=True, text=True, env=env)
+        if result.returncode:
+            raise AssertionError(f"git {args[0]} failed: {result.stderr.strip()}")
 
     def _write_manifest(self, mode: str) -> None:
         exit_code = "0" if mode == "pass" else "1"
