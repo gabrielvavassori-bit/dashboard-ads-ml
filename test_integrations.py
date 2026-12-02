@@ -2203,6 +2203,7 @@ class HTTPRouteTests(unittest.TestCase):
                 "accountDailySeries": daily,
                 "items": [{"code": f"MLB{multiplier}", "sku": "SKU-IGUAL", "title": "Produto",
                            "totalRevenue": 100 * multiplier, "investment": 10 * multiplier,
+                           "adsRevenue": 20 * multiplier,
                            "units": 1, "orders": 1}],
             }, "")
 
