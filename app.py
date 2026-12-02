@@ -133,6 +133,35 @@ def _send_password_reset_email(recipient: str, token: str) -> bool:
             return response.status in (200, 201, 202) and bool(answer.get("id"))
     except (HTTPError, URLError, TimeoutError, ValueError):
         return False
+
+
+def _send_self_signup_email(recipient: str, token: str) -> bool:
+    """Send an address-verification link; provider acceptance is not delivery proof."""
+    if not RESEND_API_KEY or not RESET_EMAIL_FROM or not APP_PUBLIC_URL.startswith("https://"):
+        return False
+    link = _absolute_app_url(f"/ativar-conta?token={quote(token, safe='')}")
+    body = json.dumps({
+        "from": RESET_EMAIL_FROM,
+        "to": [recipient],
+        "subject": "Confirme seu cadastro no Dash Ads",
+        "html": (
+            "<p>Confirme seu e-mail e defina sua senha para usar o modo offline. "
+            "Este link e de uso unico e vale por 30 minutos:</p><p><a href=\""
+            + _html.escape(link, quote=True) + "\">Ativar conta</a></p>"
+            "<p>Se voce nao solicitou isto, ignore esta mensagem.</p>"
+        ),
+    }).encode("utf-8")
+    request = Request("https://api.resend.com/emails", data=body, method="POST", headers={
+        "Authorization": f"Bearer {RESEND_API_KEY}",
+        "Content-Type": "application/json",
+        "User-Agent": "curl/8.0",
+    })
+    try:
+        with urlopen(request, timeout=10) as response:
+            answer = json.load(response)
+            return response.status in (200, 201, 202) and bool(answer.get("id"))
+    except (HTTPError, URLError, TimeoutError, ValueError):
+        return False
 ONLINE_TZ = ZoneInfo("America/Sao_Paulo")
 ONLINE_CACHE_PENDING_PREFIX = "__ONLINE_CACHE_PENDING__:"
 ONLINE_CACHE_INTEGRITY_PREFIX = "__ONLINE_CACHE_INTEGRITY__:"
@@ -1980,6 +2009,35 @@ def _current_user(handler):
     return user, token
 
 
+def _offline_only_user(user) -> bool:
+    return bool(user and user["access_origin"] == "self_service")
+
+
+def _online_only_path(path: str) -> bool:
+    return (
+        path == "/online" or path.startswith("/online/")
+        or path == "/contas" or path.startswith("/contas/")
+        or path == "/ml-link" or path.startswith("/ml-link/")
+        or path in ("/inteligencia-vendas", "/inteligencia-vendas/", "/teste", "/teste/")
+        or path.startswith("/api/inteligencia/")
+        or path.startswith("/api/promotions")
+        or path in ("/api/finance-profile", "/api/governance/summary")
+    )
+
+
+def _block_offline_only_route(handler, path: str) -> bool:
+    if not _online_only_path(path):
+        return False
+    user, _ = _current_user(handler)
+    if not _offline_only_user(user):
+        return False
+    if path.startswith("/api/"):
+        _send_json(handler, {"ok": False, "error": "assinatura_online_necessaria"}, 403)
+    else:
+        _send_html(handler, templates.render_error_page("O modo online nao esta liberado para esta conta. O modo offline continua disponivel."), 403)
+    return True
+
+
 def _current_ml_account(user, token):
     links = db.list_active_ml_links_for_user(user["id"])
     session = db.get_session(token) if token else None
@@ -3311,6 +3369,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = url.path
         try:
+            if _block_offline_only_route(self, path):
+                return
             if path == "/healthz":
                 _send_json(self, {"ok": True, "revision": os.environ.get("RENDER_GIT_COMMIT", "")[:12]})
                 return
@@ -3417,6 +3477,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/cadastrar":
                 _send_html(self, templates.render_register())
+                return
+            if path == "/cadastro":
+                _send_html(self, templates.render_self_signup())
+                return
+            if path == "/ativar-conta":
+                signup_token = (parse_qs(url.query or "").get("token", [""])[0] or "").strip()
+                _send_html(self, templates.render_self_signup_activation(signup_token, db.self_signup_token_valid(signup_token)))
                 return
             if path == "/redefinir-senha":
                 reset_token = (parse_qs(url.query or "").get("token", [""])[0] or "").strip()
@@ -3537,6 +3604,7 @@ class Handler(BaseHTTPRequestHandler):
                         linked_client_name=linked_name,
                         sales_enabled=_sales_access_allowed(user),
                         account_count=len(links),
+                        offline_only=_offline_only_user(user),
                     ),
                 )
                 return
@@ -3977,6 +4045,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = url.path
         try:
+            if _block_offline_only_route(self, path):
+                return
             if path in ("/api/promotions/preview", "/api/promotions/confirm"):
                 user, token = _current_user(self)
                 if not user:
@@ -4012,6 +4082,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/cadastrar":
                 self._post_register()
+                return
+            if path == "/cadastro":
+                self._post_self_signup()
+                return
+            if path == "/ativar-conta":
+                self._post_self_signup_activation()
                 return
             if path == "/redefinir-senha":
                 self._post_password_reset()
@@ -4160,6 +4236,49 @@ class Handler(BaseHTTPRequestHandler):
             db.log_audit(user["id"], "password_reset.accepted_by_provider", "", _client_ip(self))
         _send_html(self, templates.render_register(info="Se a conta estiver ativa, o link foi solicitado ao provedor de email. Confira a caixa de entrada e spam."))
 
+    def _post_self_signup(self):
+        form = _parse_form(self)
+        name = (form.get("name", "") or "").strip()
+        email = (form.get("email", "") or "").strip().lower()
+        if not name or len(name) > 100 or not email or "@" not in email or len(email) > 254:
+            _send_html(self, templates.render_self_signup("Informe nome e email validos.", name=name, email=email), 400)
+            return
+        token = secrets.token_urlsafe(32)
+        if db.save_self_signup_token(email, name, token, _client_ip(self)):
+            if not _send_self_signup_email(email, token):
+                db.cancel_self_signup_token(token)
+                db.log_audit(None, "self_signup.send_failed", "", _client_ip(self))
+        _send_html(self, templates.render_self_signup(
+            info="Se o endereco puder ser cadastrado, verifique seu email para confirmar a conta. Se o link nao chegar, tente novamente mais tarde."
+        ))
+
+    def _post_self_signup_activation(self):
+        form = _parse_form(self)
+        token = str(form.get("token") or "").strip()
+        password = form.get("password", "") or ""
+        password2 = form.get("password2", "") or ""
+        if not db.self_signup_token_valid(token):
+            _send_html(self, templates.render_self_signup_activation(token, False), 400)
+            return
+        if password != password2:
+            db.record_self_signup_attempt(token)
+            _send_html(self, templates.render_self_signup_activation(
+                token, db.self_signup_token_valid(token), "As senhas nao conferem."
+            ), 400)
+            return
+        try:
+            password_hash = auth.hash_password(password)
+        except ValueError as exc:
+            db.record_self_signup_attempt(token)
+            _send_html(self, templates.render_self_signup_activation(
+                token, db.self_signup_token_valid(token), str(exc)
+            ), 400)
+            return
+        if not db.redeem_self_signup_token(token, password_hash):
+            _send_html(self, templates.render_self_signup_activation(token, False), 400)
+            return
+        _send_html(self, templates.render_login(info="Conta ativada. Entre para usar o modo offline."))
+
     def _post_password_reset(self):
         form = _parse_form(self)
         token = str(form.get("token") or "").strip()
@@ -4201,6 +4320,7 @@ class Handler(BaseHTTPRequestHandler):
                     str(exc),
                     linked_client_name=linked_name,
                     sales_enabled=_sales_access_allowed(user),
+                    offline_only=_offline_only_user(user),
                 ),
                 400,
             )
@@ -4216,6 +4336,7 @@ class Handler(BaseHTTPRequestHandler):
                     "Envie os dois arquivos: planilha de vendas e relatorio de publicidade.",
                     linked_client_name=linked_name,
                     sales_enabled=_sales_access_allowed(user),
+                    offline_only=_offline_only_user(user),
                 ),
                 400,
             )
@@ -4231,7 +4352,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     dashboard_data = build_data(sales_path, ads_path)
                     link = db.get_active_ml_link_for_user(user["id"])
-                    if link and (link["client_id"] or "").strip():
+                    if not _offline_only_user(user) and link and (link["client_id"] or "").strip():
                         dashboard_data["onlineBeta"] = _build_online_beta_payload(
                             dashboard_data,
                             client=(link["client_id"] or "").strip(),

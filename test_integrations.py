@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import hmac
 import importlib
+import io
 import json
 import os
 import pathlib
@@ -12,8 +13,10 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from datetime import date, timedelta
 from unittest.mock import patch
+from xml.sax.saxutils import escape as xml_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse, urlencode
@@ -90,6 +93,33 @@ class PasswordResetEmailTransportTests(unittest.TestCase):
              patch.object(app, "APP_PUBLIC_URL", "https://example.com"), \
              patch.object(app, "urlopen", side_effect=send):
             self.assertTrue(app._send_password_reset_email("recipient@example.com", "test-token"))
+
+    def test_self_signup_email_contains_only_activation_link(self):
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, *_args):
+                return b'{"id":"test-signup-email"}'
+
+        def send(request, timeout):
+            payload = json.loads(request.data)
+            self.assertEqual(request.get_header("User-agent"), "curl/8.0")
+            self.assertEqual(timeout, 10)
+            self.assertIn("/ativar-conta?token=signup-token", payload["html"])
+            self.assertNotIn("/redefinir-senha", payload["html"])
+            return Response()
+
+        with patch.object(app, "RESEND_API_KEY", "test-key"), \
+             patch.object(app, "RESET_EMAIL_FROM", "Test <test@example.com>"), \
+             patch.object(app, "APP_PUBLIC_URL", "https://example.com"), \
+             patch.object(app, "urlopen", side_effect=send):
+            self.assertTrue(app._send_self_signup_email("recipient@example.com", "signup-token"))
 
 
 
@@ -695,6 +725,10 @@ class HTTPRouteTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         db.init_db()
+        # This suite shares one temporary database across modules in discovery.
+        # Keep signup throttling fixtures local to these HTTP route tests.
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM self_signup_tokens")
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.base_url = f"http://127.0.0.1:{cls.server.server_port}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -742,6 +776,247 @@ class HTTPRouteTests(unittest.TestCase):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
         return build_opener(NoRedirect)
+
+    @staticmethod
+    def _minimal_xlsx(sheet_name, rows):
+        """Small valid OOXML workbook for the public upload seam; no external fixture."""
+        ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        cells = []
+        for row_number, values in rows:
+            row_cells = "".join(
+                f'<c r="{chr(64 + column)}{row_number}" t="inlineStr"><is><t>{xml_escape(str(value))}</t></is></c>'
+                for column, value in values.items()
+            )
+            cells.append(f'<row r="{row_number}">{row_cells}</row>')
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as workbook:
+            workbook.writestr("xl/workbook.xml", (
+                f'<workbook xmlns="{ns}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                f'<sheets><sheet name="{xml_escape(sheet_name)}" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ))
+            workbook.writestr("xl/_rels/workbook.xml.rels", (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Target="worksheets/sheet1.xml" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"/>'
+                '</Relationships>'
+            ))
+            workbook.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{ns}"><sheetData>{"".join(cells)}</sheetData></worksheet>')
+        return stream.getvalue()
+
+    def test_self_signup_requires_email_proof_then_opens_offline_only(self):
+        email = "new-offline-user@example.com"
+        with urlopen(f"{self.base_url}/cadastro", timeout=5) as response:
+            self.assertIn(b"Criar conta gratuita", response.read())
+
+        delivered = []
+        with patch.object(app, "_send_self_signup_email", side_effect=lambda address, token: delivered.append((address, token)) or True):
+            request = Request(
+                f"{self.base_url}/cadastro",
+                data=urlencode({"name": "Cliente Offline", "email": email}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urlopen(request, timeout=5) as response:
+                self.assertIn(b"verifique", response.read().lower())
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0][0], email)
+
+        token = delivered[0][1]
+        opener = self._no_redirect_opener()
+        login_before = Request(
+            f"{self.base_url}/login",
+            data=urlencode({"email": email, "password": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as denied:
+            opener.open(login_before, timeout=5)
+        self.assertEqual(denied.exception.code, 401)
+        denied.exception.close()
+
+        with urlopen(f"{self.base_url}/ativar-conta?{urlencode({'token': token})}", timeout=5) as response:
+            self.assertIn(b"Definir senha", response.read())
+        activate = Request(
+            f"{self.base_url}/ativar-conta",
+            data=urlencode({"token": token, "password": "SenhaSegura123!", "password2": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urlopen(activate, timeout=5) as response:
+            self.assertIn(b"Conta ativada", response.read())
+
+        with self.assertRaises(HTTPError) as reused:
+            urlopen(activate, timeout=5)
+        self.assertEqual(reused.exception.code, 400)
+        reused.exception.close()
+
+        with self.assertRaises(HTTPError) as logged_in:
+            opener.open(login_before, timeout=5)
+        self.assertEqual(logged_in.exception.code, 302)
+        cookie = logged_in.exception.headers.get("Set-Cookie", "").split(";", 1)[0]
+        logged_in.exception.close()
+        with urlopen(Request(f"{self.base_url}/", headers={"Cookie": cookie}), timeout=5) as response:
+            home = response.read().decode()
+        self.assertIn("Modo offline", home)
+        self.assertNotIn("Abrir online beta", home)
+        with self.assertRaises(HTTPError) as online:
+            urlopen(Request(f"{self.base_url}/online?confirmed=1", headers={"Cookie": cookie}), timeout=5)
+        self.assertEqual(online.exception.code, 403)
+        online.exception.close()
+
+        for path in ("/contas", "/ml-link/start", "/inteligencia-vendas", "/online/consolidado", "/api/promotions", "/api/finance-profile"):
+            with self.subTest(path=path), self.assertRaises(HTTPError) as blocked:
+                urlopen(Request(f"{self.base_url}{path}", headers={"Cookie": cookie}), timeout=5)
+            self.assertEqual(blocked.exception.code, 403)
+            blocked.exception.close()
+
+        admin_cookie = self._admin_cookie()
+        with urlopen(Request(f"{self.base_url}/admin?q={email}", headers={"Cookie": admin_cookie}), timeout=5) as response:
+            admin_page = response.read().decode()
+        self.assertIn(email, admin_page)
+        self.assertIn("Cadastro proprio", admin_page)
+
+    def test_self_signup_existing_email_is_not_claimed_or_disclosed(self):
+        existing = "already-eduzz@example.com"
+        self._login_cookie(existing)
+        sent = []
+        with patch.object(app, "_send_self_signup_email", side_effect=lambda address, token: sent.append(address) or True):
+            bodies = []
+            for email in (existing, "fresh-for-neutral-response@example.com"):
+                request = Request(
+                    f"{self.base_url}/cadastro",
+                    data=urlencode({"name": "Mesmo Nome", "email": email}).encode(),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urlopen(request, timeout=5) as response:
+                    bodies.append(response.read())
+        self.assertEqual(bodies[0], bodies[1])
+        self.assertEqual(sent, ["fresh-for-neutral-response@example.com"])
+
+    def test_self_signup_expired_link_and_request_limit(self):
+        email = "signup-limit@example.com"
+        delivered = []
+        with patch.object(app, "_send_self_signup_email", side_effect=lambda address, token: delivered.append(token) or True):
+            for _ in range(4):
+                request = Request(
+                    f"{self.base_url}/cadastro",
+                    data=urlencode({"name": "Limite", "email": email}).encode(),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urlopen(request, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+        self.assertEqual(len(delivered), 3)
+
+        expired = "expired-signup-link"
+        self.assertTrue(db.save_self_signup_token("expired-signup@example.com", "Expirado", expired, "other-test-ip", ttl_seconds=-1))
+        with urlopen(f"{self.base_url}/ativar-conta?token={expired}", timeout=5) as response:
+            self.assertIn(b"Link invalido ou expirado", response.read())
+        request = Request(
+            f"{self.base_url}/ativar-conta",
+            data=urlencode({"token": expired, "password": "SenhaSegura123!", "password2": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as blocked:
+            urlopen(request, timeout=5)
+        self.assertEqual(blocked.exception.code, 400)
+        blocked.exception.close()
+
+    def test_self_signup_failed_delivery_and_bad_password_attempts_never_activate(self):
+        failed_token = []
+        with patch.object(app, "_send_self_signup_email", side_effect=lambda address, token: failed_token.append(token) or False):
+            request = Request(
+                f"{self.base_url}/cadastro",
+                data=urlencode({"name": "Sem Entrega", "email": "undelivered-signup@example.com"}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        self.assertFalse(db.self_signup_token_valid(failed_token[0]))
+        self.assertIsNone(db.get_user_by_email("undelivered-signup@example.com"))
+
+        token = "too-many-bad-signup-passwords"
+        self.assertTrue(db.save_self_signup_token("bad-attempts@example.com", "Tentativas", token, "attempts-test-ip"))
+        for _ in range(5):
+            request = Request(
+                f"{self.base_url}/ativar-conta",
+                data=urlencode({"token": token, "password": "short", "password2": "short"}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as blocked:
+                urlopen(request, timeout=5)
+            self.assertEqual(blocked.exception.code, 400)
+            blocked.exception.close()
+        self.assertFalse(db.self_signup_token_valid(token))
+        self.assertFalse(db.redeem_self_signup_token(token, auth.hash_password("SenhaSegura123!")))
+        self.assertIsNone(db.get_user_by_email("bad-attempts@example.com"))
+
+    def test_self_signup_user_can_generate_offline_dashboard_without_persisting_uploads(self):
+        email = "self-upload@example.com"
+        token = "self-upload-verification-token"
+        self.assertTrue(db.save_self_signup_token(email, "Usuario Offline", token, "upload-test-ip"))
+        self.assertTrue(db.redeem_self_signup_token(token, auth.hash_password("SenhaSegura123!")))
+        login = Request(
+            f"{self.base_url}/login",
+            data=urlencode({"email": email, "password": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as logged_in:
+            self._no_redirect_opener().open(login, timeout=5)
+        cookie = logged_in.exception.headers.get("Set-Cookie", "").split(";", 1)[0]
+        logged_in.exception.close()
+
+        sales = self._minimal_xlsx("Vendas BR", [
+            (6, {1: "SKU", 2: "# de anúncio", 3: "Data de venda", 4: "Unidades", 5: "Receita por produtos (BRL)", 6: "Título do anúncio", 7: "Preço unitário de venda do anúncio (BRL)"}),
+            (7, {1: "SKU-TESTE", 2: "MLB123456", 3: "1 de dezembro de 2026 09:00 hs.", 4: "1", 5: "100", 6: "Produto teste", 7: "100"}),
+        ])
+        ads = self._minimal_xlsx("Relatório Anúncios patrocinados", [
+            (2, {3: "Campanha", 4: "Título do anúncio patrocinado", 5: "Código do anúncio", 6: "Status", 7: "Impressões", 8: "Cliques", 12: "Receita", 13: "Investimento", 18: "Vendas por publicidade", 19: "Receita por vendas diretas", 20: "Receita por vendas indiretas"}),
+            (3, {1: "01-nov-2026", 2: "01-dez-2026", 3: "Campanha teste", 4: "Produto teste", 5: "MLB123456", 6: "Ativo", 7: "1000", 8: "20", 12: "50", 13: "10", 18: "1", 19: "50", 20: "0"}),
+        ])
+        boundary = b"self-signup-upload-boundary"
+        body = b""
+        for field, filename, content in (("sales", "vendas.xlsx", sales), ("ads", "ads.xlsx", ads)):
+            body += b"--" + boundary + b"\r\n"
+            body += f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'.encode()
+            body += b"Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+            body += content + b"\r\n"
+        body += b"--" + boundary + b"--\r\n"
+        before = set(pathlib.Path(TEST_DIR.name).rglob("*.xlsx"))
+        request = Request(
+            f"{self.base_url}/gerar",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary.decode()}", "Cookie": cookie},
+            method="POST",
+        )
+        with patch.object(db, "get_active_ml_link_for_user", return_value={"client_id": "another-client", "advertiser_id": "123"}), \
+             patch.object(app, "_build_online_beta_payload", side_effect=AssertionError("online cache leaked to free user")):
+            with urlopen(request, timeout=10) as response:
+                output = response.read().decode()
+                self.assertEqual(response.status, 200)
+        self.assertTrue("Produto teste" in output, "offline output omitted product title")
+        self.assertTrue("MLB123456" in output, "offline output omitted item identifier")
+        self.assertEqual(before, set(pathlib.Path(TEST_DIR.name).rglob("*.xlsx")))
+
+    def test_self_signup_eduzz_upgrade_preserves_identity_and_releases_free_entitlement_block(self):
+        email = "later-buyer@example.com"
+        token = "buyer-signup-token"
+        self.assertTrue(db.save_self_signup_token(email, "Cliente Gratuito", token, "upgrade-test-ip"))
+        self.assertTrue(db.redeem_self_signup_token(token, auth.hash_password("SenhaSegura123!")))
+        before = db.get_user_by_email(email)
+        self.assertEqual(before["beta_enabled"], 0)
+        user_id = db.upsert_user_from_webhook(email, "Cliente Pago", "buyer-101", "contract-101", "online", "active", None)
+        after = db.get_user_by_email(email)
+        self.assertEqual(user_id, before["id"])
+        self.assertEqual(after["password_hash"], before["password_hash"])
+        self.assertEqual(after["access_origin"], "eduzz")
+        self.assertIsNone(after["beta_enabled"])
+        self.assertEqual(after["sales_enabled"], 1)
 
     def test_promotions_api_requires_authenticated_user(self):
         for path, method in (

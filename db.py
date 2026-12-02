@@ -161,6 +161,22 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS self_signup_tokens (
+    token_hash TEXT PRIMARY KEY,
+    email TEXT NOT NULL COLLATE NOCASE,
+    name TEXT NOT NULL,
+    ip_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    used_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_self_signup_email_created
+    ON self_signup_tokens(email, created_at);
+CREATE INDEX IF NOT EXISTS idx_self_signup_ip_created
+    ON self_signup_tokens(ip_hash, created_at);
+
 CREATE TABLE IF NOT EXISTS admins (
     email         TEXT PRIMARY KEY COLLATE NOCASE,
     password_hash TEXT NOT NULL,
@@ -705,6 +721,8 @@ def upsert_user_from_webhook(
                        plan=COALESCE(?, plan),
                        status=?,
                        expires_at=?,
+                       beta_enabled=CASE WHEN access_origin='self_service' THEN NULL ELSE beta_enabled END,
+                       sales_enabled=CASE WHEN access_origin='self_service' THEN 1 ELSE sales_enabled END,
                        updated_at=?
                    WHERE id=?""",
                 (name, buyer_id, contract_id, access_origin, plan, status, expires_at, ts, row["id"]),
@@ -1226,6 +1244,116 @@ def reset_user_password(user_id: int):
         conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
     finally:
         conn.close()
+
+
+def save_self_signup_token(email: str, name: str, token: str, ip: str, ttl_seconds: int = 1800) -> bool:
+    """Reserve an email-verification link without creating a login-capable user."""
+    email = email.strip().lower()
+    ip_hash = hashlib.sha256((ip or "unknown").encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    ts = now()
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
+                conn.execute("ROLLBACK")
+                return False
+            recent_email = conn.execute(
+                "SELECT COUNT(*) FROM self_signup_tokens WHERE email=? AND created_at>?",
+                (email, ts - 3600),
+            ).fetchone()[0]
+            # A forwarded IP may be caller-controlled or shared by a whole proxy/NAT.
+            # Bound total provider sends without letting that header decide eligibility.
+            recent_total = conn.execute(
+                "SELECT COUNT(*) FROM self_signup_tokens WHERE created_at>?",
+                (ts - 3600,),
+            ).fetchone()[0]
+            if recent_email >= 3 or recent_total >= 100:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                "INSERT INTO self_signup_tokens(token_hash,email,name,ip_hash,expires_at,created_at) VALUES (?,?,?,?,?,?)",
+                (digest, email, name, ip_hash, ts + ttl_seconds, ts),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+
+def cancel_self_signup_token(token: str) -> None:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE self_signup_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL", (now(), digest))
+    finally:
+        conn.close()
+
+
+def self_signup_token_valid(token: str) -> bool:
+    if not token:
+        return False
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT expires_at,used_at,attempts FROM self_signup_tokens WHERE token_hash=?", (digest,)
+        ).fetchone()
+        return bool(row and row["used_at"] is None and row["expires_at"] >= now() and row["attempts"] < 5)
+    finally:
+        conn.close()
+
+
+def record_self_signup_attempt(token: str) -> None:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        conn.execute(
+            """UPDATE self_signup_tokens SET attempts=attempts+1
+               WHERE token_hash=? AND used_at IS NULL AND expires_at>=? AND attempts<5""",
+            (digest, now()),
+        )
+    finally:
+        conn.close()
+
+
+def redeem_self_signup_token(token: str, password_hash: str) -> bool:
+    """Atomically claim the verified address and activate an offline-only user."""
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM self_signup_tokens WHERE token_hash=?", (digest,)).fetchone()
+            if not row or row["used_at"] is not None or row["expires_at"] < now() or row["attempts"] >= 5:
+                conn.execute("ROLLBACK")
+                return False
+            if conn.execute("SELECT 1 FROM users WHERE email=?", (row["email"],)).fetchone():
+                conn.execute("ROLLBACK")
+                return False
+            ts = now()
+            cur = conn.execute(
+                """INSERT INTO users
+                   (email,name,access_origin,plan,status,beta_enabled,sales_enabled,expires_at,password_hash,created_at,updated_at)
+                   VALUES (?,?,'self_service','offline_free','active',0,0,NULL,?,?,?)""",
+                (row["email"], row["name"], password_hash, ts, ts),
+            )
+            conn.execute("UPDATE self_signup_tokens SET used_at=? WHERE email=? AND used_at IS NULL", (ts, row["email"]))
+            conn.execute(
+                "INSERT INTO audit_log (user_id,action,detail,ip,created_at) VALUES (?,?,?,?,?)",
+                (cur.lastrowid, "self_signup.verified", "", "", ts),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
 
 def save_password_reset_token(user_id: int, token: str, ttl_seconds: int = 1800) -> bool:
