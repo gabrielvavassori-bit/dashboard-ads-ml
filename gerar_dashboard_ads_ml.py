@@ -5,6 +5,7 @@ import re
 import zipfile
 import copy
 from datetime import datetime
+import unicodedata
 import xml.etree.ElementTree as ET
 
 
@@ -195,6 +196,21 @@ def detect_ads_period(ads_rows):
         "dateFrom": date_from.strftime("%Y-%m-%d") if date_from else "",
         "dateTo": date_to.strftime("%Y-%m-%d") if date_to else "",
     }
+
+
+def validate_ads_columns(ads_rows):
+    header = next((row for row_number, row in ads_rows if row_number == 2), {})
+    expected = {
+        3: "campanha", 4: "titulo do anuncio patrocinado", 5: "codigo do anuncio",
+        6: "status", 7: "impressoes", 8: "cliques", 12: "receita",
+        13: "investimento", 18: "vendas por publicidade",
+        19: "receita por vendas diretas", 20: "receita por vendas indiretas",
+    }
+    for column, label in expected.items():
+        actual = unicodedata.normalize("NFKD", text(header.get(column))).encode("ascii", "ignore").decode().lower()
+        actual = " ".join(actual.split())
+        if not actual.startswith(label):
+            raise ValueError(f"Coluna {column} do relatorio Ads mudou: esperado {label}.")
 
 
 def parse_ml_date(value):
@@ -689,7 +705,7 @@ def read_treated_sales(sales_file):
     return sales
 
 
-def read_raw_sales(sales_file):
+def read_raw_sales(sales_file, *, date_to=None, audit=None):
     sales_rows = read_sheet(sales_file, "Vendas BR")
     header = {}
     for row_number, row in sales_rows:
@@ -700,13 +716,26 @@ def read_raw_sales(sales_file):
                     header[label] = col
             break
 
-    code_col = header.get("# de anúncio", 23)
-    sku_col = header.get("SKU", 22)
-    date_col = header.get("Data da venda", 2)
-    units_col = header.get("Unidades", 7)
-    revenue_col = header.get("Receita por produtos (BRL)", 8)
-    title_col = header.get("Título do anúncio", 26)
-    unit_price_col = header.get("Preço unitário de venda do anúncio (BRL)", 28)
+    date_header = "Data de venda" if "Data de venda" in header else "Data da venda"
+    required = (
+        "# de anúncio", "SKU", date_header, "Unidades",
+        "Receita por produtos (BRL)", "Título do anúncio",
+        "Preço unitário de venda do anúncio (BRL)",
+    )
+    for label in required:
+        if label not in header:
+            raise ValueError(f"Coluna obrigatoria ausente em Vendas BR: {label}.")
+    code_col = header["# de anúncio"]
+    sku_col = header["SKU"]
+    date_col = header[date_header]
+    units_col = header["Unidades"]
+    revenue_col = header["Receita por produtos (BRL)"]
+    title_col = header["Título do anúncio"]
+    unit_price_col = header["Preço unitário de venda do anúncio (BRL)"]
+    cutoff = datetime.fromisoformat(date_to).date() if date_to else None
+    excluded_after = 0
+    first_observed = None
+    last_observed = None
 
     sales = {}
     report_last_day = 0
@@ -722,15 +751,21 @@ def read_raw_sales(sales_file):
         sale_date = text(row.get(date_col))
         sale_sort = parse_ml_date(sale_date)
         sale_dt = parse_ml_datetime(sale_date)
+        if cutoff and sale_dt is None:
+            raise ValueError(f"Data da venda nao reconhecida na linha {row_number} de Vendas BR.")
+        if cutoff and sale_dt.date() > cutoff:
+            excluded_after += 1
+            continue
+        if sale_dt:
+            observed = sale_dt.date()
+            first_observed = observed if first_observed is None else min(first_observed, observed)
+            last_observed = observed if last_observed is None else max(last_observed, observed)
         sale_day = sale_dt.toordinal() if sale_dt else 0
         if sale_day:
             report_last_day = max(report_last_day, sale_day)
-        if product_revenue == 0 and unit_price and units:
-            product_revenue = unit_price * units
-        if units == 0 and product_revenue:
-            units = 1
         item = sales.setdefault(code, {
             "sku": text(row.get(sku_col)),
+            "sourceSkus": set(),
             "code": code,
             "title": text(row.get(title_col)),
             "lastSaleDate": "",
@@ -756,6 +791,8 @@ def read_raw_sales(sales_file):
             item["title"] = text(row.get(title_col))
         if not item["sku"] and text(row.get(sku_col)):
             item["sku"] = text(row.get(sku_col))
+        if text(row.get(sku_col)):
+            item["sourceSkus"].add(text(row.get(sku_col)))
         if unit_price and sale_sort >= item.get("lastSaleSort", 0):
             item["lastSaleDate"] = sale_date
             item["lastSaleSort"] = sale_sort
@@ -772,6 +809,9 @@ def read_raw_sales(sales_file):
     total_units = sum(item["units"] for item in sales.values())
     total_revenue = sum(item["productRevenue"] for item in sales.values())
     for item in sales.values():
+        item["sourceSkuCount"] = len(item["sourceSkus"])
+        item["skuIsReference"] = item["sourceSkuCount"] > 1
+        item["sourceSkus"] = sorted(item["sourceSkus"])
         item["unitsShare"] = item["units"] / total_units if total_units else 0
         item["revenueShare"] = item["productRevenue"] / total_revenue if total_revenue else 0
         item["totalRevenue"] = item["productRevenue"]
@@ -785,6 +825,13 @@ def read_raw_sales(sales_file):
         item["daysSinceLastSale"] = days_since_sale
         item["avgGapDays"] = avg_gap_days
         item["salesPaceAlert"] = bool(avg_gap_days and days_since_sale >= 2 and days_since_sale > avg_gap_days * 1.5)
+    if audit is not None:
+        audit.update({
+            "excludedAfterAdsPeriod": excluded_after,
+            "firstObservedSale": first_observed.isoformat() if first_observed else "",
+            "lastObservedSale": last_observed.isoformat() if last_observed else "",
+            "multiSkuMlbCount": sum(item["skuIsReference"] for item in sales.values()),
+        })
     return sales
 
 
@@ -1085,16 +1132,20 @@ def aggregate_by_campaign(items):
 def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
     ads_sheet = find_sheet_name(ads_file, "Relatório Anúncios patrocinados", contains=("relat", "patrocin"))
     client_name = detect_client_name(sales_file)
+    ads_rows = read_sheet(ads_file, ads_sheet)
+    validate_ads_columns(ads_rows)
+    ads_period = detect_ads_period(ads_rows)
+    if not ads_period["dateFrom"] or not ads_period["dateTo"]:
+        raise ValueError("Periodo do relatorio Ads nao reconhecido; nao e seguro comparar os arquivos.")
+    offline_import = {}
     if has_sheet(sales_file, "Planilha2"):
         sales = read_treated_sales(sales_file)
         sales_source = "tratada"
     else:
         find_sheet_name(sales_file, "Vendas BR")
-        sales = read_raw_sales(sales_file)
+        sales = read_raw_sales(sales_file, date_to=ads_period["dateTo"], audit=offline_import)
         sales_source = "virgem"
 
-    ads_rows = read_sheet(ads_file, ads_sheet)
-    ads_period = detect_ads_period(ads_rows)
     ads_rows, ads_deduplication = deduplicate_ads_rows(ads_rows)
     ads = {}
     for row_number, row in ads_rows:
@@ -1252,8 +1303,8 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
     finalizados_sem_sku = [item for item in all_decision_items if not item.get("sku")]
     decision_items = [item for item in all_decision_items if item.get("sku")]
     total_revenue = sum(item["totalRevenue"] for item in items)
-    total_investment = sum(item["investment"] for item in items)
-    total_ads_revenue = sum(item.get("adsRevenue", 0) for item in items)
+    total_investment = sum(item["investment"] for item in all_decision_items)
+    total_ads_revenue = sum(item.get("adsRevenue", 0) for item in all_decision_items)
     total_ads_direct_revenue = sum(item.get("adsDirectRevenue", 0) for item in items)
     total_organic_revenue = max(0, total_revenue - total_ads_direct_revenue)
     total_tacos_base_revenue = total_revenue
@@ -1284,6 +1335,7 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
         "meta": {
             "period": ads_period,
             "adsDeduplication": ads_deduplication,
+            "offlineImport": offline_import,
         },
         "items": sorted(all_decision_items, key=lambda item: (
             0 if not item.get("sku") else
@@ -1548,6 +1600,18 @@ def render_dashboard(data):
     <section class="demo-mode-notice" role="status"><strong>MODO DEMO ATIVO</strong><span>Dados comerciais anonimizados somente nesta visualização.</span><a href="/admin">Voltar ao Admin para desativar</a></section>
     """ if demo_mode.get("enabled") else ""
     online_notice = html.escape(str(online_mode.get("notice") or ""))
+    offline_import = ((data.get("meta") or {}).get("offlineImport") or {})
+    offline_period = ((data.get("meta") or {}).get("period") or {})
+    offline_notice = ""
+    if not online_mode and offline_period.get("dateFrom") and offline_period.get("dateTo"):
+        date_range = f"{offline_period['dateFrom']} a {offline_period['dateTo']}"
+        ignored = int(offline_import.get("excludedAfterAdsPeriod") or 0)
+        offline_notice = (
+            f"Modo offline · janela do Ads: {date_range}. "
+            f"Vendas após o fim dessa janela ignoradas: {ignored}. "
+            "Valores indicativos dos arquivos enviados; não há atualização ao vivo nem comprovação de cobertura diária."
+        )
+        offline_notice = html.escape(offline_notice)
     online_period = online_mode.get("onlinePeriod") or {}
     period_mode = str(online_period.get("mode") or "30d")
     period_month = html.escape(str(online_period.get("month") or ""))
@@ -2144,6 +2208,7 @@ def render_dashboard(data):
       <button class="page-tab" data-view="finance" type="button">Custos e impostos</button>
     </nav>
     {f'<section class="online-notice">{online_notice}</section>' if online_notice else ''}
+    {f'<section class="online-notice" role="status">{offline_notice}</section>' if offline_notice else ''}
     {online_period_filter}
     <section class="kpis" id="kpis"></section>
     {account_daily_chart}
