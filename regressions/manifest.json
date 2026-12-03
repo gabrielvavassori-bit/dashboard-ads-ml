@@ -484,9 +484,9 @@
   "severity": "ALTA",
   "components": ["offline_import", "offline_dashboard"],
   "domains": ["dash_ads_offline", "financial_reporting"],
-  "tags": ["source_fidelity", "no_invented_revenue", "period_alignment", "ads_only_spend", "legacy_multisku"],
+  "tags": ["source_fidelity", "no_invented_revenue", "period_alignment", "ads_only_spend", "legacy_multisku", "ctr_ads_coverage", "unallocated_bundle_revenue"],
   "file_globs": ["gerar_dashboard_ads_ml.py", "test_offline_import.py", ".github/workflows/critical-regressions.yml"],
-  "invariant": "No modo offline, o cabecalho real dos dois XLSX e validado; mudanca desconhecida falha explicitamente. Vendas posteriores ao fim do periodo Ads nao entram na comparacao. Receita zero informada permanece zero, SKU de MLB multivariacao e apenas referencia, e investimento Ads de anuncios sem venda participa do KPI da conta. A visao informa que os dados enviados sao indicativos e nao ao vivo.",
+  "invariant": "No modo offline, o cabecalho real dos dois XLSX e validado; mudanca desconhecida falha explicitamente. Vendas fora dos dois limites do periodo Ads nao entram na comparacao. Receita zero informada permanece zero; receita sem MLB e linhas sem receita ficam identificadas como lacuna, sem atribuicao arbitraria aos filhos de um pacote. SKU de MLB multivariacao e apenas referencia; investimento Ads sem linha de venda participa do KPI sem certificar venda zero. CTR Ads abaixo de 3% exige pelo menos 1.000 impressoes patrocinadas e cliques completos; ausencia de metrica fica N/D. A visao informa que os arquivos sao indicativos e nao comprovam cobertura diaria nem atualizacao ao vivo.",
   "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_offline_import"], "blocking": true}]
 },
 {
