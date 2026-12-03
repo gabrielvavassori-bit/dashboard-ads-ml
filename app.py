@@ -2013,11 +2013,11 @@ def _offline_only_user(user) -> bool:
     return bool(user and (user["access_origin"] == "self_service" or not auth.user_is_active(user)))
 
 
-def _verified_eduzz_checkout_url() -> str:
+def _verified_eduzz_checkout_url(url_key: str = "EDUZZ_CHECKOUT_URL", proof_key: str = "EDUZZ_CHECKOUT_OFFER_VERIFIED") -> str:
     """Fail closed until the exact product offer is verified and configured."""
-    if os.environ.get("EDUZZ_CHECKOUT_OFFER_VERIFIED", "").strip() != "1":
+    if os.environ.get(proof_key, "").strip() != "1":
         return ""
-    candidate = os.environ.get("EDUZZ_CHECKOUT_URL", "").strip()
+    candidate = os.environ.get(url_key, "").strip()
     try:
         parsed = urlparse(candidate)
         if (
@@ -2054,10 +2054,15 @@ def _block_offline_only_route(handler, path: str) -> bool:
     if path.startswith("/api/"):
         _send_json(handler, {"ok": False, "error": "assinatura_online_necessaria"}, 403)
     elif path == "/online" and handler.command == "GET" and auth.user_can_use_offline(user):
+        previous_eduzz_customer = user["access_origin"] in ("eduzz", "manual_promoted_eduzz")
+        checkout_url = (
+            _verified_eduzz_checkout_url("EDUZZ_REACTIVATION_CHECKOUT_URL", "EDUZZ_REACTIVATION_OFFER_VERIFIED")
+            if previous_eduzz_customer else _verified_eduzz_checkout_url()
+        )
         _send_html(handler, templates.render_online_subscription_choice(
             user["access_origin"],
-            _verified_eduzz_checkout_url(),
-            os.environ.get("EDUZZ_SEVEN_DAY_TRIAL_VERIFIED", "").strip() == "1",
+            checkout_url,
+            not previous_eduzz_customer and os.environ.get("EDUZZ_SEVEN_DAY_TRIAL_VERIFIED", "").strip() == "1",
         ), 403)
     else:
         _send_html(handler, templates.render_error_page("O modo online nao esta liberado para esta conta. O modo offline continua disponivel."), 403)
