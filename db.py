@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS users (
     cnpj              TEXT,
     eduzz_buyer_id    TEXT,
     eduzz_contract_id TEXT,
+    eduzz_event_at    INTEGER,                          -- ultimo evento de assinatura aplicado (epoch ms)
     access_origin     TEXT NOT NULL DEFAULT 'eduzz',
     plan              TEXT,
     status            TEXT NOT NULL DEFAULT 'pending',  -- pending | active | suspended | refunded | expired
@@ -338,6 +339,8 @@ def init_db():
                 conn.execute("ALTER TABLE users ADD COLUMN phone TEXT")
             if "cnpj" not in user_columns:
                 conn.execute("ALTER TABLE users ADD COLUMN cnpj TEXT")
+            if "eduzz_event_at" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN eduzz_event_at INTEGER")
             signup_columns = {row["name"] for row in conn.execute("PRAGMA table_info(self_signup_tokens)")}
             if "phone" not in signup_columns:
                 conn.execute("ALTER TABLE self_signup_tokens ADD COLUMN phone TEXT")
@@ -722,6 +725,37 @@ def upsert_intelligence_finance_cache(user_id, client_id, profile, rows):
 
 # ---------- USERS ----------
 
+class EduzzIdentityConflict(ValueError):
+    """A identidade Eduzz recebida nao corresponde ao cadastro existente."""
+
+
+class EduzzStaleEvent(ValueError):
+    """Um evento antigo ou sem data nao pode substituir um estado datado."""
+
+
+def _eduzz_identity_guard(conn, row, email, buyer_id, contract_id, *, allow_new_contract):
+    """Confere IDs sem usar correspondencia aproximada de nome ou e-mail."""
+    for field, incoming in (("eduzz_buyer_id", buyer_id), ("eduzz_contract_id", contract_id)):
+        if incoming:
+            other = conn.execute(
+                f"SELECT id FROM users WHERE {field}=? AND id<>?",
+                (incoming, row["id"] if row else -1),
+            ).fetchone()
+            if other:
+                raise EduzzIdentityConflict("eduzz_id_owned_by_another_user")
+    if row:
+        if row["eduzz_buyer_id"] and buyer_id != row["eduzz_buyer_id"]:
+            raise EduzzIdentityConflict("buyer_id_mismatch")
+        if row["eduzz_contract_id"] and contract_id != row["eduzz_contract_id"]:
+            if not allow_new_contract:
+                raise EduzzIdentityConflict("contract_id_mismatch")
+
+
+def _eduzz_event_guard(row, event_at):
+    if row and row["eduzz_event_at"] is not None:
+        if event_at is None or event_at <= row["eduzz_event_at"]:
+            raise EduzzStaleEvent("older_or_undated_event")
+
 def upsert_user_from_webhook(
     email: str,
     name: str,
@@ -730,15 +764,25 @@ def upsert_user_from_webhook(
     plan: str,
     status: str,
     expires_at,
+    event_at=None,
 ):
     """Cria ou atualiza um usuário a partir de um evento da Eduzz."""
     email = (email or "").strip().lower()
     if not email:
         return None
+    buyer_id = str(buyer_id or "").strip()
+    contract_id = str(contract_id or "").strip()
+    if not buyer_id or not contract_id:
+        raise EduzzIdentityConflict("missing_buyer_or_contract_id")
     conn = get_conn()
     try:
-        cur = conn.execute("SELECT id, access_origin FROM users WHERE email=?", (email,))
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute("SELECT * FROM users WHERE email=?", (email,))
         row = cur.fetchone()
+        _eduzz_identity_guard(conn, row, email, buyer_id, contract_id, allow_new_contract=True)
+        if row and row["eduzz_contract_id"] and row["eduzz_contract_id"] != contract_id and event_at is None:
+            raise EduzzStaleEvent("undated_contract_change")
+        _eduzz_event_guard(row, event_at)
         ts = now()
         if row:
             access_origin = "manual_promoted_eduzz" if row["access_origin"] == "manual" else "eduzz"
@@ -747,6 +791,7 @@ def upsert_user_from_webhook(
                    SET name=COALESCE(?, name),
                        eduzz_buyer_id=COALESCE(?, eduzz_buyer_id),
                        eduzz_contract_id=COALESCE(?, eduzz_contract_id),
+                       eduzz_event_at=COALESCE(?, eduzz_event_at),
                        access_origin=?,
                        plan=COALESCE(?, plan),
                        status=?,
@@ -755,17 +800,53 @@ def upsert_user_from_webhook(
                        sales_enabled=CASE WHEN access_origin='self_service' THEN 1 ELSE sales_enabled END,
                        updated_at=?
                    WHERE id=?""",
-                (name, buyer_id, contract_id, access_origin, plan, status, expires_at, ts, row["id"]),
+                (name, buyer_id, contract_id, event_at, access_origin, plan, status, expires_at, ts, row["id"]),
             )
-            return row["id"]
+            user_id = row["id"]
         else:
             cur = conn.execute(
                 """INSERT INTO users
-                   (email, name, eduzz_buyer_id, eduzz_contract_id, access_origin, plan, status, expires_at, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (email, name, buyer_id, contract_id, "eduzz", plan, status, expires_at, ts, ts),
+                   (email, name, eduzz_buyer_id, eduzz_contract_id, eduzz_event_at, access_origin, plan, status, expires_at, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (email, name, buyer_id, contract_id, event_at, "eduzz", plan, status, expires_at, ts, ts),
             )
-            return cur.lastrowid
+            user_id = cur.lastrowid
+        conn.execute("COMMIT")
+        return user_id
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def revoke_user_from_webhook(email, buyer_id, contract_id, status, event_at=None):
+    """Revoga somente a assinatura atual, nunca outra conta ou contrato."""
+    email = (email or "").strip().lower()
+    buyer_id = str(buyer_id or "").strip()
+    contract_id = str(contract_id or "").strip()
+    if not email or not buyer_id or not contract_id:
+        raise EduzzIdentityConflict("missing_buyer_or_contract_id")
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+        if not row:
+            conn.execute("COMMIT")
+            return None
+        if not row["eduzz_buyer_id"] or not row["eduzz_contract_id"]:
+            raise EduzzIdentityConflict("subscription_not_bound")
+        _eduzz_identity_guard(conn, row, email, buyer_id, contract_id, allow_new_contract=False)
+        _eduzz_event_guard(row, event_at)
+        conn.execute(
+            "UPDATE users SET status=?, eduzz_event_at=COALESCE(?, eduzz_event_at), updated_at=? WHERE id=?",
+            (status, event_at, now(), row["id"]),
+        )
+        conn.execute("COMMIT")
+        return row["id"]
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 

@@ -316,30 +316,41 @@ def reconcile_subscriptions() -> dict:
             char for char in str(item.get("status") or "").lower()
             if char.isalnum()
         )
-        if not buyer["email"] or status not in active_statuses | inactive_statuses:
+        contract_id = str(item.get("id") or item.get("contractId") or "")
+        if not buyer["email"] or not buyer["id"] or not contract_id or status not in active_statuses | inactive_statuses:
             result["skipped"] += 1
             continue
         result["matched"] += 1
-        contract_id = str(item.get("id") or item.get("contractId") or "")
-        if status in active_statuses:
-            expires_at = _future_due_or_default(item)
-            user_id = db.upsert_user_from_webhook(
-                email=buyer["email"],
-                name=buyer["name"],
-                buyer_id=buyer["id"],
-                contract_id=contract_id,
-                plan=str(item.get("planName") or ""),
-                status="active",
-                expires_at=expires_at,
-            )
-            db.log_audit(user_id, "eduzz.reconcile_active", status)
-            result["activated"] += 1
-        else:
-            user = db.get_user_by_email(buyer["email"])
-            if user:
-                db.set_user_status(user["id"], "suspended")
-                db.log_audit(user["id"], "eduzz.reconcile_suspended", status)
-                result["suspended"] += 1
+        try:
+            if status in active_statuses:
+                current = db.get_user_by_email(buyer["email"])
+                if current and current["eduzz_contract_id"] and current["eduzz_contract_id"] != contract_id:
+                    # A listagem nao prova qual de dois contratos e o mais recente;
+                    # somente um evento datado pode trocar esse vinculo.
+                    result["skipped"] += 1
+                    continue
+                expires_at = _future_due_or_default(item)
+                user_id = db.upsert_user_from_webhook(
+                    email=buyer["email"],
+                    name=buyer["name"],
+                    buyer_id=buyer["id"],
+                    contract_id=contract_id,
+                    plan=str(item.get("planName") or ""),
+                    status="active",
+                    expires_at=expires_at,
+                    event_at=int(time.time() * 1000),
+                )
+                db.log_audit(user_id, "eduzz.reconcile_active", status)
+                result["activated"] += 1
             else:
-                result["skipped"] += 1
+                user_id = db.revoke_user_from_webhook(
+                    buyer["email"], buyer["id"], contract_id, "suspended", int(time.time() * 1000)
+                )
+                if user_id:
+                    db.log_audit(user_id, "eduzz.reconcile_suspended", status)
+                    result["suspended"] += 1
+                else:
+                    result["skipped"] += 1
+        except (db.EduzzIdentityConflict, db.EduzzStaleEvent):
+            result["skipped"] += 1
     return result
