@@ -237,7 +237,7 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
     </div>
     """
     if offline_only:
-        linked_html = '<div class="hint">Plano gratuito: somente o modo offline esta disponivel.</div>'
+        linked_html = '<div class="hint">O modo offline continua disponivel. O modo online exige assinatura ativa.</div>'
         beta_warning = ""
     consolidated_link = (
         '<div style="margin-top:12px"><a class="secondary" href="/online/consolidado">Abrir visão consolidada das contas</a></div>'

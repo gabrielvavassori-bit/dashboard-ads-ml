@@ -2002,15 +2002,15 @@ def _current_user(handler):
     if not is_admin_impersonation and auth.session_expired(sess["last_seen"]):
         db.delete_session(token)
         return None, None
-    if not is_admin_impersonation and not auth.user_is_active(sess):
+    user = db.get_user_by_id(sess["user_id"])
+    if not is_admin_impersonation and not auth.user_can_use_offline(user):
         return None, None
     db.touch_session(token)
-    user = db.get_user_by_id(sess["user_id"])
     return user, token
 
 
 def _offline_only_user(user) -> bool:
-    return bool(user and user["access_origin"] == "self_service")
+    return bool(user and (user["access_origin"] == "self_service" or not auth.user_is_active(user)))
 
 
 def _online_only_path(path: str) -> bool:
@@ -2018,7 +2018,7 @@ def _online_only_path(path: str) -> bool:
         path == "/online" or path.startswith("/online/")
         or path == "/contas" or path.startswith("/contas/")
         or path == "/ml-link" or path.startswith("/ml-link/")
-        or path in ("/inteligencia-vendas", "/inteligencia-vendas/", "/teste", "/teste/")
+        or path in ("/inteligencia-vendas", "/inteligencia-vendas/", "/teste", "/teste/", "/beta/authorize")
         or path.startswith("/api/inteligencia/")
         or path.startswith("/api/promotions")
         or path in ("/api/finance-profile", "/api/governance/summary")
@@ -2076,7 +2076,7 @@ def _current_demo_account(handler):
 
 
 def _beta_access_allowed(user) -> bool:
-    if not user:
+    if not user or not auth.user_is_active(user):
         return False
     beta_enabled = user["beta_enabled"] if "beta_enabled" in user.keys() else None
     if beta_enabled is not None:
@@ -4205,7 +4205,7 @@ class Handler(BaseHTTPRequestHandler):
             db.log_audit(user["id"] if user else None, "login.fail", email, _client_ip(self))
             _send_html(self, templates.render_login("Email ou senha invalidos.", email=email, return_to=return_to), 401)
             return
-        if not auth.user_is_active(user):
+        if not auth.user_can_use_offline(user):
             db.log_audit(user["id"], "login.inactive", user["status"], _client_ip(self))
             _send_html(self, templates.render_login(
                 "Sua assinatura nao esta ativa. Verifique seu pagamento na Eduzz ou fale com o suporte.", email=email, return_to=return_to
@@ -4214,7 +4214,7 @@ class Handler(BaseHTTPRequestHandler):
         token = auth.new_session_token()
         db.create_session(user["id"], token, _client_ip(self), self.headers.get("User-Agent", "")[:200])
         db.log_audit(user["id"], "login.ok", "", _client_ip(self))
-        _redirect(self, return_to, set_cookie=auth.make_set_cookie(token))
+        _redirect(self, "/" if _offline_only_user(user) else return_to, set_cookie=auth.make_set_cookie(token))
 
     def _post_register(self):
         form = _parse_form(self)
@@ -4223,7 +4223,7 @@ class Handler(BaseHTTPRequestHandler):
             _send_html(self, templates.render_register("Informe um email valido.", email=email), 400)
             return
         user = db.get_user_by_email(email)
-        if user and auth.user_is_active(user):
+        if user and auth.user_can_use_offline(user):
             token = secrets.token_urlsafe(32)
             if not db.save_password_reset_token(user["id"], token):
                 _send_html(self, templates.render_register("Limite de solicitacoes atingido. Tente novamente mais tarde.", email=email), 429)
@@ -4234,7 +4234,7 @@ class Handler(BaseHTTPRequestHandler):
                 _send_html(self, templates.render_register("O envio do email esta indisponivel. Nenhuma senha foi alterada.", email=email), 503)
                 return
             db.log_audit(user["id"], "password_reset.accepted_by_provider", "", _client_ip(self))
-        _send_html(self, templates.render_register(info="Se a conta estiver ativa, o link foi solicitado ao provedor de email. Confira a caixa de entrada e spam."))
+        _send_html(self, templates.render_register(info="Se a conta estiver apta ao acesso offline, o link foi solicitado ao provedor de email. Confira a caixa de entrada e spam."))
 
     def _post_self_signup(self):
         form = _parse_form(self)
@@ -4940,7 +4940,7 @@ class Handler(BaseHTTPRequestHandler):
             # Se o usuario estava vencido, manter expires_at antigo continua bloqueando no login.
             db.set_user_access_window(user_id, status="active", expires_at=None)
         else:
-            db.set_user_status(user_id, new_status)
+            db.set_user_admin_status(user_id, new_status)
         db.log_audit(user_id, f"admin.set_status:{new_status}", admin["email"], _client_ip(self))
         _sync_beta_user_if_enabled(user_id)
         _redirect(self, f"/admin?info=Status%20alterado%20para%20{new_status}")
