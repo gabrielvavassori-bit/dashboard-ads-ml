@@ -47,3 +47,16 @@ jobs:
           test_integrations.HTTPRouteTests.test_expired_eduzz_customer_can_request_password_reset_for_offline_access
           test_integrations.HTTPRouteTests.test_checkout_choice_requires_verified_official_offer_and_never_promises_unverified_trial
           test_integrations.HTTPRouteTests.test_new_offline_customer_sees_trial_only_with_both_offer_proofs
+      - name: REGRESSION-091 Eduzz identity and event ordering
+        env:
+          RODAR_SCHEDULER: "0"
+        run: >-
+          python -m unittest -v
+          test_integrations.IntegrationTests.test_confirmed_self_signup_is_promoted_by_signed_paid_event_without_duplicate
+          test_integrations.IntegrationTests.test_older_revocation_cannot_downgrade_newer_paid_event
+          test_integrations.IntegrationTests.test_newer_expiration_blocks_online_without_removing_user
+          test_integrations.IntegrationTests.test_conflicting_eduzz_identity_is_recorded_without_cross_account_changes
+          test_integrations.IntegrationTests.test_old_contract_revocation_does_not_cancel_new_contract
+          test_integrations.IntegrationTests.test_revocation_cannot_block_unbound_offline_signup
+          test_integrations.IntegrationTests.test_undated_event_cannot_switch_contract
+          test_integrations.IntegrationTests.test_invoice_expired_without_contract_loss_does_not_revoke_paid_subscription

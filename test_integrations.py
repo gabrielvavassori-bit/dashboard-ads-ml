@@ -378,6 +378,139 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(user["access_origin"], "manual_promoted_eduzz")
         self.assertEqual(user["eduzz_contract_id"], "contract-1")
 
+    def test_confirmed_self_signup_is_promoted_by_signed_paid_event_without_duplicate(self):
+        email = "confirmed-offline@example.com"
+        self.assertTrue(db.save_self_signup_token(email, "Cliente Offline", "confirmed-token", "test-ip"))
+        self.assertTrue(db.redeem_self_signup_token("confirmed-token", auth.hash_password("SenhaSegura123!")))
+        before = db.get_user_by_email(email)
+        event = payload("promote-104", "myeduzz.invoice_paid")
+        event["data"]["buyer"]["email"] = email
+        event["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(event)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertEqual(webhook.process_event(raw, signature)["message"], "Evento ja processado")
+        after = db.get_user_by_email(email)
+        self.assertEqual(after["id"], before["id"])
+        self.assertEqual(after["password_hash"], before["password_hash"])
+        self.assertEqual(after["access_origin"], "eduzz")
+        self.assertEqual(after["eduzz_buyer_id"], "buyer-1")
+        self.assertEqual(after["eduzz_contract_id"], "contract-1")
+        self.assertEqual(after["status"], "active")
+        self.assertTrue(auth.user_is_active(after))
+        self.assertTrue(auth.user_can_use_offline(after))
+        conn = db.get_conn()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM users WHERE email=?", (email,)).fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_older_revocation_cannot_downgrade_newer_paid_event(self):
+        paid = payload("paid-newer-104", "myeduzz.invoice_paid")
+        paid["sentDate"] = "2026-12-03T11:00:00Z"
+        raw, signature = signed(paid)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        old = payload("expired-older-104", "myeduzz.invoice_expired")
+        old["data"]["contract"]["status"] = "expired"
+        old["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(old)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertEqual(db.get_user_by_email("cliente@example.com")["status"], "active")
+        self.assertEqual(db.get_webhook_event("expired-older-104")["error"], "older_or_undated_event")
+
+    def test_newer_expiration_blocks_online_without_removing_user(self):
+        paid = payload("paid-first-104", "myeduzz.invoice_paid")
+        paid["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(paid)
+        webhook.process_event(raw, signature)
+        user_id = db.get_user_by_email("cliente@example.com")["id"]
+        expired = payload("expired-later-104", "myeduzz.invoice_expired")
+        expired["data"]["contract"]["status"] = "expired"
+        expired["sentDate"] = "2026-12-03T11:00:00Z"
+        raw, signature = signed(expired)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        user = db.get_user_by_email("cliente@example.com")
+        self.assertEqual(user["id"], user_id)
+        self.assertEqual(user["status"], "expired")
+        self.assertFalse(auth.user_is_active(user))
+        self.assertTrue(auth.user_can_use_offline(user))
+
+    def test_conflicting_eduzz_identity_is_recorded_without_cross_account_changes(self):
+        original = payload("identity-first-104", "myeduzz.invoice_paid")
+        raw, signature = signed(original)
+        webhook.process_event(raw, signature)
+        conflicting = payload("identity-conflict-104", "myeduzz.invoice_paid")
+        conflicting["data"]["buyer"]["id"] = "other-buyer"
+        raw, signature = signed(conflicting)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        user = db.get_user_by_email("cliente@example.com")
+        self.assertEqual(user["eduzz_buyer_id"], "buyer-1")
+        self.assertEqual(db.get_webhook_event("identity-conflict-104")["error"], "buyer_id_mismatch")
+        wrong_email = payload("identity-other-email-104", "myeduzz.invoice_paid")
+        wrong_email["data"]["buyer"]["email"] = "another@example.com"
+        raw, signature = signed(wrong_email)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertIsNone(db.get_user_by_email("another@example.com"))
+        self.assertEqual(db.get_webhook_event("identity-other-email-104")["error"], "eduzz_id_owned_by_another_user")
+
+    def test_old_contract_revocation_does_not_cancel_new_contract(self):
+        first = payload("first-contract-104", "myeduzz.invoice_paid")
+        first["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(first)
+        webhook.process_event(raw, signature)
+        renewed = payload("renewed-contract-104", "myeduzz.invoice_paid")
+        renewed["data"]["contract"]["id"] = "contract-2"
+        renewed["sentDate"] = "2026-12-03T11:00:00Z"
+        raw, signature = signed(renewed)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        old = payload("old-contract-canceled-104", "myeduzz.invoice_canceled")
+        old["data"]["contract"]["status"] = "canceled"
+        old["sentDate"] = "2026-12-03T12:00:00Z"
+        raw, signature = signed(old)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        user = db.get_user_by_email("cliente@example.com")
+        self.assertEqual(user["eduzz_contract_id"], "contract-2")
+        self.assertEqual(user["status"], "active")
+        self.assertEqual(db.get_webhook_event("old-contract-canceled-104")["error"], "contract_id_mismatch")
+
+    def test_revocation_cannot_block_unbound_offline_signup(self):
+        email = "offline-unbound@example.com"
+        self.assertTrue(db.save_self_signup_token(email, "Cliente Gratuito", "unbound-token", "test-ip"))
+        self.assertTrue(db.redeem_self_signup_token("unbound-token", auth.hash_password("SenhaSegura123!")))
+        before = db.get_user_by_email(email)
+        event = payload("unbound-cancel-104", "myeduzz.invoice_canceled")
+        event["data"]["contract"]["status"] = "canceled"
+        event["data"]["buyer"]["email"] = email
+        raw, signature = signed(event)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        after = db.get_user_by_email(email)
+        self.assertEqual(after["id"], before["id"])
+        self.assertEqual(after["status"], before["status"])
+        self.assertEqual(db.get_webhook_event("unbound-cancel-104")["error"], "subscription_not_bound")
+
+    def test_invoice_expired_without_contract_loss_does_not_revoke_paid_subscription(self):
+        paid = payload("invoice-current-paid-104", "myeduzz.invoice_paid")
+        paid["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(paid)
+        webhook.process_event(raw, signature)
+        old_invoice = payload("invoice-older-expired-104", "myeduzz.invoice_expired")
+        old_invoice["sentDate"] = "2026-12-03T11:00:00Z"
+        raw, signature = signed(old_invoice)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertEqual(db.get_user_by_email("cliente@example.com")["status"], "active")
+        self.assertEqual(db.get_webhook_event("invoice-older-expired-104")["error"], "contract_status_unproven")
+
+    def test_undated_event_cannot_switch_contract(self):
+        first = payload("dated-first-104", "myeduzz.invoice_paid")
+        first["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(first)
+        webhook.process_event(raw, signature)
+        undated = payload("undated-second-104", "myeduzz.invoice_paid")
+        undated["data"]["contract"]["id"] = "contract-2"
+        raw, signature = signed(undated)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertEqual(db.get_user_by_email("cliente@example.com")["eduzz_contract_id"], "contract-1")
+        self.assertEqual(db.get_webhook_event("undated-second-104")["error"], "undated_contract_change")
+
     def test_invalid_signature_is_rejected(self):
         raw, _ = signed(payload("event-signature", "myeduzz.invoice_paid"))
         result = webhook.process_event(raw, "invalid")
@@ -585,11 +718,11 @@ class IntegrationTests(unittest.TestCase):
         eduzz_api.request_json = lambda path, params=None: {
             "items": [
                 {
-                    "id": "contract-reactivate",
+                    "id": "contract-old",
                     "status": "upToDate",
                     "productId": "3032224",
                     "customer": {
-                        "id": "buyer-new",
+                        "id": "buyer-old",
                         "name": "Cliente Reativado",
                         "email": "reativar@example.com",
                     },
@@ -800,11 +933,14 @@ class HTTPRouteTests(unittest.TestCase):
         self._governance_rule_loader.stop()
 
     def _login_cookie(self, email="cliente@example.com"):
+        # Cada usuario de teste representa uma identidade Eduzz distinta.
+        fixture_id = "1" if email == "cliente@example.com" else hashlib.sha256(email.encode()).hexdigest()[:12]
+        existing = db.get_user_by_email(email)
         user_id = db.upsert_user_from_webhook(
             email=email,
             name="Cliente Teste",
-            buyer_id="buyer-1",
-            contract_id="contract-1",
+            buyer_id=existing["eduzz_buyer_id"] if existing and existing["eduzz_buyer_id"] else f"buyer-{fixture_id}",
+            contract_id=existing["eduzz_contract_id"] if existing and existing["eduzz_contract_id"] else f"contract-{fixture_id}",
             plan="ADS ML",
             status="active",
             expires_at=None,
@@ -3033,8 +3169,8 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertEqual(suspended.exception.code, 302)
         suspended.exception.close()
         db.upsert_user_from_webhook(
-            email=email, name="Cliente Bloqueado", buyer_id="buyer-blocked-102",
-            contract_id="contract-blocked-102", plan="ADS ML", status="active", expires_at=None,
+            email=email, name="Cliente Bloqueado", buyer_id=db.get_user_by_id(user_id)["eduzz_buyer_id"],
+            contract_id=db.get_user_by_id(user_id)["eduzz_contract_id"], plan="ADS ML", status="active", expires_at=None,
         )
         with self.assertRaises(HTTPError) as denied:
             urlopen(Request(
