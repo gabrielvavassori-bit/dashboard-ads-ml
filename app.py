@@ -2018,6 +2018,10 @@ def _verified_eduzz_checkout_url(url_key: str = "EDUZZ_CHECKOUT_URL", proof_key:
     if os.environ.get(proof_key, "").strip() != "1":
         return ""
     candidate = os.environ.get(url_key, "").strip()
+    # This standard-price Eduzz offer was inspected on 2026-12-03 and still
+    # advertises a seven-day trial. It is not a valid reactivation checkout.
+    if url_key == "EDUZZ_REACTIVATION_CHECKOUT_URL" and candidate.rstrip("/").lower() == "https://sun.eduzz.com/kw8zvkjb01":
+        return ""
     try:
         parsed = urlparse(candidate)
         if (
@@ -4271,11 +4275,18 @@ class Handler(BaseHTTPRequestHandler):
         form = _parse_form(self)
         name = (form.get("name", "") or "").strip()
         email = (form.get("email", "") or "").strip().lower()
+        phone_raw = (form.get("phone", "") or "").strip()
+        cnpj_raw = (form.get("cnpj", "") or "").strip()
+        phone = re.sub(r"\D", "", phone_raw)
+        cnpj = re.sub(r"[^A-Za-z0-9]", "", cnpj_raw).upper()
         if not name or len(name) > 100 or not email or "@" not in email or len(email) > 254:
-            _send_html(self, templates.render_self_signup("Informe nome e email validos.", name=name, email=email), 400)
+            _send_html(self, templates.render_self_signup("Informe nome e email validos.", name=name, email=email, phone=phone_raw, cnpj=cnpj_raw), 400)
+            return
+        if (phone_raw and (not re.fullmatch(r"[\d\s()+.\-]+", phone_raw) or len(phone) not in (10, 11))) or (cnpj_raw and (not re.fullmatch(r"[A-Za-z\d\s./\-]+", cnpj_raw) or len(cnpj) != 14 or not cnpj[-2:].isdigit())):
+            _send_html(self, templates.render_self_signup("Informe telefone e CNPJ validos ou deixe os campos opcionais vazios.", name=name, email=email, phone=phone_raw, cnpj=cnpj_raw), 400)
             return
         token = secrets.token_urlsafe(32)
-        if db.save_self_signup_token(email, name, token, _client_ip(self)):
+        if db.save_self_signup_token(email, name, token, _client_ip(self), phone=phone, cnpj=cnpj):
             if not _send_self_signup_email(email, token):
                 db.cancel_self_signup_token(token)
                 db.log_audit(None, "self_signup.send_failed", "", _client_ip(self))

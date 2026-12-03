@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS users (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     email             TEXT NOT NULL UNIQUE COLLATE NOCASE,
     name              TEXT,
+    phone             TEXT,
+    cnpj              TEXT,
     eduzz_buyer_id    TEXT,
     eduzz_contract_id TEXT,
     access_origin     TEXT NOT NULL DEFAULT 'eduzz',
@@ -166,6 +168,8 @@ CREATE TABLE IF NOT EXISTS self_signup_tokens (
     token_hash TEXT PRIMARY KEY,
     email TEXT NOT NULL COLLATE NOCASE,
     name TEXT NOT NULL,
+    phone TEXT,
+    cnpj TEXT,
     ip_hash TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
@@ -330,6 +334,15 @@ def init_db():
                          ELSE 'manual'
                        END"""
                 )
+            if "phone" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN phone TEXT")
+            if "cnpj" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN cnpj TEXT")
+            signup_columns = {row["name"] for row in conn.execute("PRAGMA table_info(self_signup_tokens)")}
+            if "phone" not in signup_columns:
+                conn.execute("ALTER TABLE self_signup_tokens ADD COLUMN phone TEXT")
+            if "cnpj" not in signup_columns:
+                conn.execute("ALTER TABLE self_signup_tokens ADD COLUMN cnpj TEXT")
             if "admin_access_blocked" not in user_columns:
                 conn.execute("ALTER TABLE users ADD COLUMN admin_access_blocked INTEGER NOT NULL DEFAULT 0")
                 # Preserve administratively suspended legacy accounts. Billing-only
@@ -1276,7 +1289,8 @@ def reset_user_password(user_id: int):
         conn.close()
 
 
-def save_self_signup_token(email: str, name: str, token: str, ip: str, ttl_seconds: int = 1800) -> bool:
+def save_self_signup_token(email: str, name: str, token: str, ip: str, ttl_seconds: int = 1800,
+                           phone: str = "", cnpj: str = "") -> bool:
     """Reserve an email-verification link without creating a login-capable user."""
     email = email.strip().lower()
     ip_hash = hashlib.sha256((ip or "unknown").encode("utf-8")).hexdigest()
@@ -1303,8 +1317,8 @@ def save_self_signup_token(email: str, name: str, token: str, ip: str, ttl_secon
                 conn.execute("ROLLBACK")
                 return False
             conn.execute(
-                "INSERT INTO self_signup_tokens(token_hash,email,name,ip_hash,expires_at,created_at) VALUES (?,?,?,?,?,?)",
-                (digest, email, name, ip_hash, ts + ttl_seconds, ts),
+                "INSERT INTO self_signup_tokens(token_hash,email,name,phone,cnpj,ip_hash,expires_at,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (digest, email, name, phone or None, cnpj or None, ip_hash, ts + ttl_seconds, ts),
             )
             conn.execute("COMMIT")
             return True
@@ -1368,11 +1382,11 @@ def redeem_self_signup_token(token: str, password_hash: str) -> bool:
             ts = now()
             cur = conn.execute(
                 """INSERT INTO users
-                   (email,name,access_origin,plan,status,beta_enabled,sales_enabled,expires_at,password_hash,created_at,updated_at)
-                   VALUES (?,?,'self_service','offline_free','active',0,0,NULL,?,?,?)""",
-                (row["email"], row["name"], password_hash, ts, ts),
+                   (email,name,phone,cnpj,access_origin,plan,status,beta_enabled,sales_enabled,expires_at,password_hash,created_at,updated_at)
+                   VALUES (?,?,?,?,'self_service','offline_free','active',0,0,NULL,?,?,?)""",
+                (row["email"], row["name"], row["phone"], row["cnpj"], password_hash, ts, ts),
             )
-            conn.execute("UPDATE self_signup_tokens SET used_at=? WHERE email=? AND used_at IS NULL", (ts, row["email"]))
+            conn.execute("UPDATE self_signup_tokens SET used_at=?,phone=NULL,cnpj=NULL WHERE email=? AND used_at IS NULL", (ts, row["email"]))
             conn.execute(
                 "INSERT INTO audit_log (user_id,action,detail,ip,created_at) VALUES (?,?,?,?,?)",
                 (cur.lastrowid, "self_signup.verified", "", "", ts),
