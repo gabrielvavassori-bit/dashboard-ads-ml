@@ -533,11 +533,22 @@ def render_admin_users(users, query: str = "", info: str = "", recovery_view: di
         except Exception:
             return "-"
 
+    def fmt_usage_ts(ts):
+        return time.strftime("%d/%m/%Y %H:%M UTC", time.gmtime(int(ts))) if ts else "-"
+
     rows = []
     for u in users:
         status = u["status"] or "pending"
         plan = (u["plan"] or "")[:30]
         has_pwd = "sim" if u["password_hash"] else "nao"
+        usage = u.get("usage") or {}
+        usage_html = (
+            f'<b>Offline:</b> {int(usage.get("offline_30d") or 0)} &nbsp; '
+            f'<b>Online:</b> {int(usage.get("online_30d") or 0)}'
+            f'<div style="font-size:11px;color:#667085;margin-top:4px">'
+            f'Último offline: {fmt_usage_ts(usage.get("last_offline_at"))}<br>'
+            f'Último online: {fmt_usage_ts(usage.get("last_online_at"))}</div>'
+        )
         origin = u["access_origin"] or "eduzz"
         if origin == "self_service":
             origin_label = '<span class="pill pending">Cadastro proprio</span>'
@@ -626,6 +637,7 @@ def render_admin_users(users, query: str = "", info: str = "", recovery_view: di
           <td>{origin_label}{origin_note}<div style="margin-top:6px">{beta_label}</div><div style="margin-top:6px">{sales_label}</div></td>
           <td><span class="pill {status}">{status}</span></td>
           <td>{_html.escape(plan)}</td>
+          <td>{usage_html}</td>
           <td>{fmt_ts(u['expires_at'])}</td>
           <td>{has_pwd}</td>
           <td>{fmt_ts(u['created_at'])}</td>
@@ -789,10 +801,10 @@ def render_admin_users(users, query: str = "", info: str = "", recovery_view: di
     </div>
     <table>
       <thead>
-        <tr><th>Email/Nome</th><th>Origem</th><th>Status</th><th>Plano</th><th>Expira em</th><th>Senha?</th><th>Criado</th><th>Acoes</th></tr>
+        <tr><th>Email/Nome</th><th>Origem</th><th>Status</th><th>Plano</th><th>Uso (30 dias UTC)</th><th>Expira em</th><th>Senha?</th><th>Criado</th><th>Acoes</th></tr>
       </thead>
       <tbody>
-        {''.join(rows) if rows else '<tr><td colspan="8" style="text-align:center;color:#667085;padding:24px">Nenhum cliente encontrado.</td></tr>'}
+        {''.join(rows) if rows else '<tr><td colspan="9" style="text-align:center;color:#667085;padding:24px">Nenhum cliente encontrado.</td></tr>'}
       </tbody>
     </table>
     """

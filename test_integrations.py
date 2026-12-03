@@ -14,7 +14,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 from xml.sax.saxutils import escape as xml_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -899,6 +899,47 @@ class OfflineAccessMigrationTests(unittest.TestCase):
                 self.assertFalse(auth.user_is_active(db.get_user_by_id(6)))
 
 
+class UsageCounterTests(unittest.TestCase):
+    def test_utc_30_day_boundary_dedupe_and_isolation(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(db, "DB_PATH", pathlib.Path(directory) / "usage.db"):
+            db.init_db()
+            owner = db.upsert_manual_user("usage-owner@example.com", "Owner")
+            other = db.upsert_manual_user("usage-other@example.com", "Other")
+            db.create_session(owner, "owner-session", "", "")
+            db.create_session(other, "other-session", "", "")
+            db.set_user_ml_slot_limit(owner, 2)
+            first_account = db.upsert_user_ml_link(owner, "owner-one", slot_number=1)
+            second_account = db.upsert_user_ml_link(owner, "owner-two", slot_number=2)
+            other_account = db.upsert_user_ml_link(other, "other-one", slot_number=1)
+            as_of = int(datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp())
+            cutoff = as_of - 30 * 86400
+            self.assertTrue(db.record_user_usage(owner, "offline", "owner-session", occurred_at=cutoff - 1))
+            self.assertTrue(db.record_user_usage(owner, "offline", "owner-session", occurred_at=cutoff))
+            self.assertTrue(db.record_user_usage(other, "offline", "other-session", occurred_at=as_of))
+            self.assertTrue(db.record_user_usage(owner, "online", "owner-session", first_account, occurred_at=as_of))
+            self.assertFalse(db.record_user_usage(owner, "online", "owner-session", first_account, occurred_at=as_of))
+            self.assertTrue(db.record_user_usage(owner, "online", "owner-session", second_account, occurred_at=as_of))
+            self.assertFalse(db.record_user_usage(owner, "online", "owner-session", other_account, occurred_at=as_of))
+            self.assertFalse(db.record_user_usage(owner, "online", "other-session", first_account, occurred_at=as_of))
+            stats = db.usage_stats_for_users([owner], as_of=as_of)
+            self.assertEqual(set(stats), {owner})
+            self.assertEqual(stats[owner]["offline_30d"], 1)
+            self.assertEqual(stats[owner]["online_30d"], 2)
+            self.assertEqual(stats[owner]["last_offline_at"], cutoff)
+            self.assertTrue(db.record_user_usage(owner, "online", "owner-session", first_account, occurred_at=as_of + 86400))
+            self.assertEqual(db.usage_stats_for_users([owner], as_of=as_of + 86400)[owner]["online_30d"], 3)
+            conn = db.get_conn()
+            try:
+                stored = conn.execute("SELECT session_digest FROM usage_events WHERE mode='online' LIMIT 1").fetchone()
+                self.assertNotEqual(stored["session_digest"], "owner-session")
+            finally:
+                conn.close()
+            db.create_session(owner, "admin-impersonation", "", "", replace_existing=False,
+                              impersonated_by_admin="admin@example.com")
+            self.assertFalse(db.record_user_usage(owner, "offline", "admin-impersonation", occurred_at=as_of))
+            self.assertEqual(db.usage_stats_for_users([owner], as_of=as_of)[owner]["offline_30d"], 1)
+
+
 class HTTPRouteTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1201,6 +1242,25 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertTrue("Produto teste" in output, "offline output omitted product title")
         self.assertTrue("MLB123456" in output, "offline output omitted item identifier")
         self.assertEqual(before, set(pathlib.Path(TEST_DIR.name).rglob("*.xlsx")))
+        usage = db.usage_stats_for_users([db.get_user_by_email(email)["id"]])[db.get_user_by_email(email)["id"]]
+        self.assertEqual(usage["offline_30d"], 1)
+        self.assertEqual(usage["online_30d"], 0)
+        with urlopen(Request(f"{self.base_url}/admin?q={email}", headers={"Cookie": self._admin_cookie()}), timeout=5) as response:
+            admin_page = response.read().decode()
+        self.assertIn("Uso (30 dias UTC)", admin_page)
+        self.assertIn("<b>Offline:</b> 1", admin_page)
+
+    def test_rejected_offline_upload_does_not_count_usage(self):
+        user_id, cookie = self._login_cookie("usage-rejected-105@example.com")
+        request = Request(
+            f"{self.base_url}/gerar", data=b"invalid",
+            headers={"Content-Type": "multipart/form-data; boundary=missing", "Cookie": cookie}, method="POST",
+        )
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(request, timeout=5)
+        self.assertEqual(rejected.exception.code, 400)
+        rejected.exception.close()
+        self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["offline_30d"], 0)
 
     def test_self_signup_eduzz_upgrade_preserves_identity_and_releases_free_entitlement_block(self):
         email = "later-buyer@example.com"
@@ -1638,8 +1698,8 @@ class HTTPRouteTests(unittest.TestCase):
             thread.join(timeout=3)
 
     def test_online_renders_dash_ads_when_link_exists(self):
-        user_id, cookie = self._login_cookie("linked@example.com")
-        db.upsert_user_ml_link(
+        user_id, cookie = self._login_cookie("usage-online-105@example.com")
+        account_id = db.upsert_user_ml_link(
             user_id,
             client_id="conta-ativa",
             ml_user_id="14252670",
@@ -1673,6 +1733,14 @@ class HTTPRouteTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(syntax.returncode, 0, syntax.stderr)
+            self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["online_30d"], 1)
+            for path in ("/online?confirmed=1", "/online?confirmed=1&period=7d"):
+                with urlopen(Request(f"{self.base_url}{path}", headers={"Cookie": cookie}), timeout=5) as repeated:
+                    self.assertEqual(repeated.status, 200)
+                    repeated.read()
+            self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["online_30d"], 1)
+            self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["last_online_at"] is not None, True)
+            self.assertEqual(db.get_ml_account_for_user(user_id, account_id)["id"], account_id)
         finally:
             app._build_online_dashboard_data = original
 
@@ -1707,6 +1775,7 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertIn("2026-07-01 a 2026-07-30", body)
         for forbidden in ("Receita Total", "Gerar excel", "Baixar HTML", "data-view-mode", "Ver leitura", "setTimeout", "R$"):
             self.assertNotIn(forbidden, body)
+        self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["online_30d"], 0)
 
     def test_online_repair_pending_retries_without_rendering_financial_values(self):
         user_id, cookie = self._login_cookie("integrity-pending@example.com")

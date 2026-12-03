@@ -73,6 +73,20 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
+CREATE TABLE IF NOT EXISTS usage_events (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id        INTEGER NOT NULL,
+    mode           TEXT NOT NULL CHECK(mode IN ('offline','online')),
+    account_id     INTEGER,
+    session_digest TEXT,
+    utc_date       TEXT NOT NULL,
+    occurred_at    INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_usage_events_user_time ON usage_events(user_id, occurred_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_online_once
+    ON usage_events(user_id, account_id, session_digest, utc_date) WHERE mode='online';
+
 CREATE TABLE IF NOT EXISTS webhook_events (
     event_id     TEXT PRIMARY KEY,
     event_name   TEXT NOT NULL,
@@ -1262,6 +1276,73 @@ def list_all_users():
     try:
         _expire_overdue_active_users(conn)
         return conn.execute("SELECT * FROM users ORDER BY created_at DESC").fetchall()
+    finally:
+        conn.close()
+
+
+def record_user_usage(user_id: int, mode: str, session_token: str, account_id=None, occurred_at=None) -> bool:
+    """Registra somente uso real; online e unico por sessao/conta/dia UTC."""
+    if mode not in ("offline", "online") or not session_token:
+        return False
+    if mode == "online" and not account_id:
+        return False
+    ts = now() if occurred_at is None else int(occurred_at)
+    utc_date = time.strftime("%Y-%m-%d", time.gmtime(ts))
+    digest = hashlib.sha256(session_token.encode("utf-8")).hexdigest() if mode == "online" else None
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        session = conn.execute(
+            "SELECT user_id, impersonated_by_admin FROM sessions WHERE token=?",
+            (session_token,),
+        ).fetchone()
+        if not session or session["user_id"] != int(user_id) or session["impersonated_by_admin"]:
+            conn.execute("COMMIT")
+            return False
+        if mode == "online" and not conn.execute(
+            "SELECT 1 FROM user_ml_accounts WHERE id=? AND user_id=? AND status='active'",
+            (int(account_id), int(user_id)),
+        ).fetchone():
+            conn.execute("COMMIT")
+            return False
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO usage_events
+               (user_id, mode, account_id, session_digest, utc_date, occurred_at)
+               VALUES (?,?,?,?,?,?)""",
+            (int(user_id), mode, int(account_id) if mode == "online" else None, digest, utc_date, ts),
+        )
+        conn.execute("COMMIT")
+        return cur.rowcount == 1
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def usage_stats_for_users(user_ids, *, as_of=None):
+    """Janela movel de 30x24h UTC; ultimos usos sao all-time."""
+    ids = sorted({int(value) for value in user_ids})
+    if not ids:
+        return {}
+    cutoff = (now() if as_of is None else int(as_of)) - 30 * 86400
+    placeholders = ",".join("?" for _ in ids)
+    result = {user_id: {"offline_30d": 0, "online_30d": 0,
+                        "last_offline_at": None, "last_online_at": None} for user_id in ids}
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            f"""SELECT user_id, mode,
+                       SUM(CASE WHEN occurred_at>=? THEN 1 ELSE 0 END) AS count_30d,
+                       MAX(occurred_at) AS last_at
+                FROM usage_events WHERE user_id IN ({placeholders})
+                GROUP BY user_id, mode""",
+            (cutoff, *ids),
+        ).fetchall()
+        for row in rows:
+            result[row["user_id"]][f'{row["mode"]}_30d'] = int(row["count_30d"] or 0)
+            result[row["user_id"]][f'last_{row["mode"]}_at'] = row["last_at"]
+        return result
     finally:
         conn.close()
 
