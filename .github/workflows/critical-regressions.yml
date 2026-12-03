@@ -60,3 +60,13 @@ jobs:
           test_integrations.IntegrationTests.test_revocation_cannot_block_unbound_offline_signup
           test_integrations.IntegrationTests.test_undated_event_cannot_switch_contract
           test_integrations.IntegrationTests.test_invoice_expired_without_contract_loss_does_not_revoke_paid_subscription
+      - name: Issue 105 usage counters
+        env:
+          RODAR_SCHEDULER: "0"
+        run: >-
+          python -m unittest -v
+          test_integrations.UsageCounterTests
+          test_integrations.HTTPRouteTests.test_self_signup_user_can_generate_offline_dashboard_without_persisting_uploads
+          test_integrations.HTTPRouteTests.test_rejected_offline_upload_does_not_count_usage
+          test_integrations.HTTPRouteTests.test_online_renders_dash_ads_when_link_exists
+          test_integrations.HTTPRouteTests.test_online_integrity_block_hides_financial_kpis_exports_and_auto_refresh

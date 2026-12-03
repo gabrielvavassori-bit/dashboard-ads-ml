@@ -3600,6 +3600,9 @@ class Handler(BaseHTTPRequestHandler):
                         user["ml_link_label"] = ""
                         user["ml_link_detail"] = ""
                     users.append(user)
+                usage_stats = db.usage_stats_for_users(user["id"] for user in users)
+                for user in users:
+                    user["usage"] = usage_stats.get(user["id"], {})
                 info = (qs.get("info", [""])[0] or "")
                 recovery_view = _admin_integrity_recovery_view(users)
                 demo_context = auth.get_demo_context(_get_cookies(self).get(auth.DEMO_COOKIE))
@@ -3847,7 +3850,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 import consolidated_dashboard
                 import gc
-                projections, failures = [], []
+                projections, failures, delivered_account_ids = [], [], []
                 for account_id in sorted(selected_ids):
                     link = permitted[account_id]
                     with _online_dashboard_semaphore:
@@ -3861,6 +3864,7 @@ class Handler(BaseHTTPRequestHandler):
                         _attach_official_account_metrics(dashboard_data, (link["client_id"] or "").strip(),
                                                          period["dateFrom"], period["dateTo"])
                         projections.append(consolidated_dashboard.project_account(link, dashboard_data))
+                        delivered_account_ids.append(account_id)
                         del dashboard_data
                         gc.collect()
                     else:
@@ -3869,6 +3873,8 @@ class Handler(BaseHTTPRequestHandler):
                     links, selected_ids, period, projections, failures,
                     view=qs.get("view", ["hibrida"])[0], page=page,
                 ))
+                for account_id in delivered_account_ids:
+                    db.record_user_usage(user["id"], "online", token, account_id)
                 return
             if path == "/online":
                 demo_link, demo_cookie_present = _current_demo_account(self)
@@ -3991,6 +3997,8 @@ class Handler(BaseHTTPRequestHandler):
                         "csrfToken": promotion_csrf,
                     }
                     _send_html(self, render_dashboard(dashboard_data))
+                if not is_demo:
+                    db.record_user_usage(user["id"], "online", token, link["id"])
                 return
             if path in ("/teste", "/teste/"):
                 self._beta_entry()
@@ -4341,7 +4349,7 @@ class Handler(BaseHTTPRequestHandler):
         _send_html(self, templates.render_login(info="Senha redefinida. Entre novamente; as sessoes anteriores foram encerradas."))
 
     def _post_gerar(self):
-        user, _ = _current_user(self)
+        user, token = _current_user(self)
         if not user:
             _redirect(self, "/login")
             return
@@ -4404,6 +4412,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
         db.log_audit(user["id"], "dashboard.ok", "", _client_ip(self))
         _send_html(self, dashboard)
+        db.record_user_usage(user["id"], "offline", token)
 
     def _post_internal_ml_link_attach(self):
         if not ML_LINK_ATTACH_SECRET:
