@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS users (
     access_origin     TEXT NOT NULL DEFAULT 'eduzz',
     plan              TEXT,
     status            TEXT NOT NULL DEFAULT 'pending',  -- pending | active | suspended | refunded | expired
+    admin_access_blocked INTEGER NOT NULL DEFAULT 0,   -- bloqueio explicito; independe da Eduzz
     beta_enabled      INTEGER DEFAULT NULL,             -- NULL = allowlist, 1 = liberado, 0 = bloqueado
     sales_enabled     INTEGER NOT NULL DEFAULT 1,       -- 1 = inteligencia de vendas liberada, 0 = bloqueada
     expires_at        INTEGER,                          -- timestamp unix; NULL = sem expiração
@@ -329,6 +330,22 @@ def init_db():
                          ELSE 'manual'
                        END"""
                 )
+            if "admin_access_blocked" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN admin_access_blocked INTEGER NOT NULL DEFAULT 0")
+                # Preserve administratively suspended legacy accounts. Billing-only
+                # suspensions have an explicit webhook/reconciliation audit trail.
+                conn.execute("""UPDATE users SET admin_access_blocked=1
+                    WHERE COALESCE((SELECT CASE WHEN action IN (
+                        'admin.set_status:suspended', 'admin.set_status:expired',
+                        'admin.set_status:refunded', 'admin.set_status:pending') THEN 1 ELSE 0 END
+                        FROM audit_log WHERE user_id=users.id
+                        AND (action LIKE 'admin.set_status:%' OR action LIKE 'admin.grant_access:%')
+                        ORDER BY id DESC LIMIT 1), 0)=1
+                      OR (status='suspended' AND NOT EXISTS (
+                        SELECT 1 FROM audit_log WHERE user_id=users.id
+                        AND (action='eduzz.reconcile_suspended'
+                          OR action='webhook.contract_suspended'
+                          OR (action LIKE 'webhook.%' AND detail='suspended'))))""")
             if "beta_enabled" not in user_columns:
                 conn.execute("ALTER TABLE users ADD COLUMN beta_enabled INTEGER DEFAULT NULL")
             if "sales_enabled" not in user_columns:
@@ -1183,6 +1200,19 @@ def set_user_status(user_id: int, status: str, expires_at=None):
         conn.close()
 
 
+def set_user_admin_status(user_id: int, status: str, expires_at=None):
+    """Administrative suspension survives later billing callbacks until admin lifts it."""
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE users SET status=?, expires_at=COALESCE(?, expires_at), "
+            "admin_access_blocked=?, updated_at=? WHERE id=?",
+            (status, expires_at, 1, now(), user_id),
+        )
+    finally:
+        conn.close()
+
+
 def set_user_beta_access(user_id: int, enabled: bool) -> None:
     conn = get_conn()
     try:
@@ -1508,7 +1538,7 @@ def get_session(token: str):
             (token,),
         )
         cur = conn.execute(
-            """SELECT s.*, u.email, u.name, u.status, u.expires_at, u.password_hash
+            """SELECT s.*, u.email, u.name, u.status, u.expires_at, u.password_hash, u.admin_access_blocked
                FROM sessions s JOIN users u ON u.id = s.user_id
                WHERE s.token=?""",
             (token,),
@@ -1553,7 +1583,8 @@ def set_user_access_window(user_id: int, status: str = "active", expires_at=None
     conn = get_conn()
     try:
         conn.execute(
-            "UPDATE users SET status=?, expires_at=?, plan=COALESCE(?, plan), updated_at=? WHERE id=?",
+            "UPDATE users SET status=?, expires_at=?, plan=COALESCE(?, plan), "
+            "admin_access_blocked=0, updated_at=? WHERE id=?",
             (status, expires_at, plan or None, now(), user_id),
         )
     finally:

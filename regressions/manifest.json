@@ -488,6 +488,17 @@
   "file_globs": ["gerar_dashboard_ads_ml.py", "test_offline_import.py", ".github/workflows/critical-regressions.yml"],
   "invariant": "No modo offline, o cabecalho real dos dois XLSX e validado; mudanca desconhecida falha explicitamente. Vendas posteriores ao fim do periodo Ads nao entram na comparacao. Receita zero informada permanece zero, SKU de MLB multivariacao e apenas referencia, e investimento Ads de anuncios sem venda participa do KPI da conta. A visao informa que os dados enviados sao indicativos e nao ao vivo.",
   "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_offline_import"], "blocking": true}]
+},
+{
+  "id": "REGRESSION-090",
+  "title": "Offline Eduzz vencido sem reabrir bloqueio administrativo ou misturar clientes",
+  "severity": "CRITICA",
+  "components": ["authentication", "offline_dashboard", "eduzz_access"],
+  "domains": ["client_access", "client_isolation"],
+  "tags": ["expired_subscription", "billing_cancellation", "admin_block", "offline_only"],
+  "file_globs": ["auth.py", "app.py", "db.py", "templates.py", "test_integrations.py"],
+  "invariant": "Cliente Eduzz vencido ou cancelado conserva login e geracao offline; rotas online e contas ML permanecem bloqueadas. Bloqueio administrativo explicito prevalece sobre qualquer callback Eduzz e impede inclusive offline. Migracao distingue cancelamento antigo de bloqueio administrativo e falha fechada quando a origem da suspensao e desconhecida.",
+  "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_integrations.OfflineAccessMigrationTests", "test_integrations.HTTPRouteTests.test_expired_eduzz_customer_can_log_in_offline_but_not_open_online", "test_integrations.HTTPRouteTests.test_canceled_eduzz_customer_keeps_existing_session_and_offline_login", "test_integrations.HTTPRouteTests.test_active_eduzz_customer_keeps_online_options_and_manual_suspension_stays_blocked", "test_integrations.HTTPRouteTests.test_admin_suspension_blocks_eduzz_offline_even_after_billing_callback", "test_integrations.HTTPRouteTests.test_expired_eduzz_customer_generates_offline_with_linked_account_without_online_cache", "test_integrations.HTTPRouteTests.test_expired_eduzz_customer_can_request_password_reset_for_offline_access"], "blocking": true}]
 }
 ]
 }

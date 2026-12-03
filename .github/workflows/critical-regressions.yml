@@ -33,3 +33,15 @@ jobs:
           test_integrations.HTTPRouteTests.test_sales_intelligence_integrity_block_hides_online_recommendations
           test_antiregression_hook.AntiregressionStopHookTests
           test_offline_import.py
+      - name: REGRESSION-090 Eduzz offline access and admin block
+        env:
+          RODAR_SCHEDULER: "0"
+        run: >-
+          python -m unittest -v
+          test_integrations.OfflineAccessMigrationTests
+          test_integrations.HTTPRouteTests.test_expired_eduzz_customer_can_log_in_offline_but_not_open_online
+          test_integrations.HTTPRouteTests.test_canceled_eduzz_customer_keeps_existing_session_and_offline_login
+          test_integrations.HTTPRouteTests.test_active_eduzz_customer_keeps_online_options_and_manual_suspension_stays_blocked
+          test_integrations.HTTPRouteTests.test_admin_suspension_blocks_eduzz_offline_even_after_billing_callback
+          test_integrations.HTTPRouteTests.test_expired_eduzz_customer_generates_offline_with_linked_account_without_online_cache
+          test_integrations.HTTPRouteTests.test_expired_eduzz_customer_can_request_password_reset_for_offline_access
