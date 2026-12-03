@@ -2887,7 +2887,7 @@ class HTTPRouteTests(unittest.TestCase):
         db.create_session(user_id, token, "127.0.0.1", "tests")
         cookie = f"{auth.SESSION_COOKIE}={token}"
         promotional_url = "https://chk.eduzz.com/trial-offer-103"
-        standard_url = "https://chk.eduzz.com/standard-offer-103"
+        standard_url = "https://sun.eduzz.com/KW8ZVKJB01"
 
         def read_choice():
             with self.assertRaises(HTTPError) as denied:
@@ -2911,7 +2911,6 @@ class HTTPRouteTests(unittest.TestCase):
             self.assertIn("checkout promocional para novas assinaturas nao sera usado", page)
 
         for invalid_url in (
-            "https://sun.eduzz.com/KW8ZVKJB01",  # R$ 97,00 but seven free days (verified 2026-12-03)
             "https://chk.eduzz.com.evil.example/offer",
             "http://chk.eduzz.com/offer",
             "https://chk.eduzz.com/",

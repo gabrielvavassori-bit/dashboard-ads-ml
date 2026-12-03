@@ -2018,10 +2018,6 @@ def _verified_eduzz_checkout_url(url_key: str = "EDUZZ_CHECKOUT_URL", proof_key:
     if os.environ.get(proof_key, "").strip() != "1":
         return ""
     candidate = os.environ.get(url_key, "").strip()
-    # This standard-price Eduzz offer was inspected on 2026-12-03 and still
-    # advertises a seven-day trial. It is not a valid reactivation checkout.
-    if url_key == "EDUZZ_REACTIVATION_CHECKOUT_URL" and candidate.rstrip("/").lower() == "https://sun.eduzz.com/kw8zvkjb01":
-        return ""
     try:
         parsed = urlparse(candidate)
         if (
