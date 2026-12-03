@@ -857,12 +857,15 @@ class HTTPRouteTests(unittest.TestCase):
             signup_page = response.read()
             self.assertIn(b"Criar conta gratuita", signup_page)
             self.assertIn(b'<input type="text" name="name"', signup_page)
+            self.assertIn(b'name="phone"', signup_page)
+            self.assertIn(b'name="cnpj"', signup_page)
 
         delivered = []
         with patch.object(app, "_send_self_signup_email", side_effect=lambda address, token: delivered.append((address, token)) or True):
             request = Request(
                 f"{self.base_url}/cadastro",
-                data=urlencode({"name": "Cliente Offline", "email": email}).encode(),
+                data=urlencode({"name": "Cliente Offline", "email": email,
+                                "phone": "(11) 99999-1234", "cnpj": "00.000.000/E08G-12"}).encode(),
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 method="POST",
             )
@@ -894,6 +897,14 @@ class HTTPRouteTests(unittest.TestCase):
         )
         with urlopen(activate, timeout=5) as response:
             self.assertIn(b"Conta ativada", response.read())
+        user = db.get_user_by_email(email)
+        self.assertEqual(user["phone"], "11999991234")
+        self.assertEqual(user["cnpj"], "00000000E08G12")
+        conn = db.get_conn()
+        try:
+            self.assertEqual(tuple(conn.execute("SELECT phone,cnpj FROM self_signup_tokens WHERE email=?", (email,)).fetchone()), (None, None))
+        finally:
+            conn.close()
 
         with self.assertRaises(HTTPError) as reused:
             urlopen(activate, timeout=5)
@@ -2863,7 +2874,7 @@ class HTTPRouteTests(unittest.TestCase):
                 urlopen(Request(f"{self.base_url}{path}", headers={"Cookie": cookie}), timeout=5)
             self.assertEqual(denied.exception.code, 403)
             if path.startswith("/online"):
-                self.assertIn("reativar", denied.exception.read().decode().lower())
+                self.assertIn("renovar", denied.exception.read().decode().lower())
             denied.exception.close()
 
     def test_checkout_choice_requires_verified_official_offer_and_never_promises_unverified_trial(self):
@@ -2900,6 +2911,7 @@ class HTTPRouteTests(unittest.TestCase):
             self.assertIn("checkout promocional para novas assinaturas nao sera usado", page)
 
         for invalid_url in (
+            "https://sun.eduzz.com/KW8ZVKJB01",  # R$ 97,00 but seven free days (verified 2026-12-03)
             "https://chk.eduzz.com.evil.example/offer",
             "http://chk.eduzz.com/offer",
             "https://chk.eduzz.com/",
@@ -2929,7 +2941,7 @@ class HTTPRouteTests(unittest.TestCase):
             page = read_choice()
             self.assertIn(f'href="{standard_url}"', page)
             self.assertNotIn(promotional_url, page)
-            self.assertIn("Sim, quero reativar na Eduzz", page)
+            self.assertIn("Sim, quero renovar sua assinatura na Eduzz", page)
             self.assertNotIn("7 dias de teste", page)
             with urlopen(Request(f"{self.base_url}/", headers={"Cookie": cookie}), timeout=5) as response:
                 self.assertIn("Usar uploads offline", response.read().decode())
@@ -2969,7 +2981,7 @@ class HTTPRouteTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as choice:
             urlopen(Request(f"{self.base_url}/online", headers={"Cookie": old_cookie}), timeout=5)
         self.assertEqual(choice.exception.code, 403)
-        self.assertIn("reativar", choice.exception.read().decode().lower())
+        self.assertIn("renovar", choice.exception.read().decode().lower())
         choice.exception.close()
         request = Request(
             f"{self.base_url}/login",

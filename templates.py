@@ -24,7 +24,7 @@ def _layout(title: str, body: str, extra_head: str = "") -> str:
               letter-spacing:.04em; margin-bottom:18px; }}
     p  {{ color:#475467; margin:0 0 16px; }}
     label {{ display:block; font-weight:700; margin:16px 0 6px; font-size:14px; }}
-    input[type=email], input[type=password], input[type=text] {{
+    input[type=email], input[type=password], input[type=text], input[type=tel] {{
       width:100%; padding:12px 14px; border:1px solid #cfd6e4; border-radius:10px;
       font-size:15px; background:#fff;
     }}
@@ -106,7 +106,8 @@ def render_register(error: str = "", email: str = "", info: str = "") -> str:
     return _layout("Cadastrar", body)
 
 
-def render_self_signup(error: str = "", name: str = "", email: str = "", info: str = "") -> str:
+def render_self_signup(error: str = "", name: str = "", email: str = "", info: str = "",
+                       phone: str = "", cnpj: str = "") -> str:
     err_html = f'<div class="alert err">{_html.escape(error)}</div>' if error else ""
     info_html = f'<div class="alert ok">{_html.escape(info)}</div>' if info else ""
     body = f"""
@@ -116,6 +117,9 @@ def render_self_signup(error: str = "", name: str = "", email: str = "", info: s
     <form method="post" action="/cadastro">
       <label>Nome</label><input type="text" name="name" required maxlength="100" value="{_html.escape(name, quote=True)}" autocomplete="name">
       <label>Email</label><input type="email" name="email" required maxlength="254" value="{_html.escape(email, quote=True)}" autocomplete="email">
+      <label>Telefone (opcional)</label><input type="tel" name="phone" maxlength="20" value="{_html.escape(phone, quote=True)}" autocomplete="tel" inputmode="tel">
+      <label>CNPJ (opcional)</label><input type="text" name="cnpj" maxlength="18" value="{_html.escape(cnpj, quote=True)}" autocapitalize="characters">
+      <p class="hint">Telefone e CNPJ sao opcionais. Use o mesmo e-mail caso assine pela Eduzz depois.</p>
       <button type="submit">Enviar link de confirmacao</button>
     </form>
     <p class="hint" style="margin-top:18px"><a href="/login">Ja tenho conta</a></p>
@@ -305,9 +309,9 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
 def render_online_subscription_choice(access_origin: str, checkout_url: str = "", seven_day_trial: bool = False) -> str:
     """Oferta apenas informativa; nunca libera dados online por visitar o checkout."""
     reactivation = access_origin in ("eduzz", "manual_promoted_eduzz")
-    verb = "reativar" if reactivation else "assinar"
+    verb = "renovar sua assinatura" if reactivation else "assinar"
     explanation = (
-        "Sua assinatura Eduzz nao esta ativa. Voce pode continuar usando o modo offline ou reativar sua assinatura."
+        "Sua assinatura Eduzz nao esta ativa. Voce pode continuar usando o modo offline ou renovar sua assinatura."
         if reactivation else
         "O modo offline e gratuito. Para usar dados online, e necessario assinar o programa."
     )
@@ -330,7 +334,7 @@ def render_online_subscription_choice(access_origin: str, checkout_url: str = ""
     <h1>Modo online requer assinatura ativa</h1>
     <p>{explanation}</p>
     {trial}
-    <p>Deseja {verb} o programa?</p>
+    <p>{'Deseja renovar sua assinatura?' if reactivation else 'Deseja assinar o programa?'}</p>
     <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
       {yes}
       <a href="/" style="display:inline-block;padding:12px 18px;border-radius:10px;border:1px solid #cfd6e4;color:#102033;font-weight:800">Nao, continuar no offline</a>
