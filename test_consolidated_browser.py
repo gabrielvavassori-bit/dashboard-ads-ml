@@ -249,6 +249,7 @@ class ConsolidatedBrowserTests(unittest.TestCase):
         detail_account = self.page.locator("#detail-account").inner_text()
         self.assertTrue("CONTA_1" in detail_account or "CONTA_2" in detail_account)
         self.assertNotIn("CONTA_3", detail_account)
+        self.page.locator("#detail-chart svg").wait_for()
         self.assertEqual(self.page.locator("#detail-chart svg").count(), 1)
         self.page.locator("#detail-close").click()
         self.page.set_viewport_size({"width": 390, "height": 844})
