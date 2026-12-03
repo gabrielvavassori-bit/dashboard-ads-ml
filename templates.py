@@ -114,7 +114,7 @@ def render_self_signup(error: str = "", name: str = "", email: str = "", info: s
     <p>Confirme seu e-mail para criar uma senha e usar o modo offline. Este cadastro nao libera dados online nem vincula uma conta Mercado Livre.</p>
     {err_html}{info_html}
     <form method="post" action="/cadastro">
-      <label>Nome</label><input name="name" required maxlength="100" value="{_html.escape(name, quote=True)}" autocomplete="name">
+      <label>Nome</label><input type="text" name="name" required maxlength="100" value="{_html.escape(name, quote=True)}" autocomplete="name">
       <label>Email</label><input type="email" name="email" required maxlength="254" value="{_html.escape(email, quote=True)}" autocomplete="email">
       <button type="submit">Enviar link de confirmacao</button>
     </form>
@@ -320,8 +320,11 @@ def render_online_subscription_choice(access_origin: str, checkout_url: str = ""
         f'style="display:inline-block;padding:12px 18px;border-radius:10px;background:#102033;color:#fff;font-weight:800">'
         f'Sim, quero {verb} na Eduzz</a>'
         if checkout_url else
-        '<div class="alert err">A oferta online ainda nao tem um checkout verificado. '
-        'Por seguranca, nao vamos encaminhar voce para um link de compra incerto.</div>'
+        ('<div class="alert err">A reativacao ainda nao tem uma oferta propria verificada. '
+         'O checkout promocional para novas assinaturas nao sera usado para ex-assinantes.</div>'
+         if reactivation else
+         '<div class="alert err">A oferta online ainda nao tem um checkout verificado. '
+         'Por seguranca, nao vamos encaminhar voce para um link de compra incerto.</div>')
     )
     body = f"""
     <h1>Modo online requer assinatura ativa</h1>
