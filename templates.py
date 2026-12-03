@@ -243,7 +243,12 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
         '<div style="margin-top:12px"><a class="secondary" href="/online/consolidado">Abrir visão consolidada das contas</a></div>'
         if account_count > 1 else ""
     )
-    online_cards = "" if offline_only else f"""
+    online_cards = """
+      <div class="mode-card">
+        <h3>Modo online</h3>
+        <p>Quer usar os dados da conta Mercado Livre? Consulte as opcoes de assinatura sem perder seu acesso offline.</p>
+        <a class="primary" href="/online">Conhecer modo online</a>
+      </div>""" if offline_only else f"""
       <div class="mode-card">
         <h3>Inteligencia de Vendas</h3>
         <p>Abre o modulo de leitura comercial por SKU e MLB usando a mesma conta, o mesmo login e o mesmo vinculo Mercado Livre.</p>
@@ -295,6 +300,41 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
     </div>
     """
     return _layout("Painel", body, extra_head)
+
+
+def render_online_subscription_choice(access_origin: str, checkout_url: str = "", seven_day_trial: bool = False) -> str:
+    """Oferta apenas informativa; nunca libera dados online por visitar o checkout."""
+    reactivation = access_origin in ("eduzz", "manual_promoted_eduzz")
+    verb = "reativar" if reactivation else "assinar"
+    explanation = (
+        "Sua assinatura Eduzz nao esta ativa. Voce pode continuar usando o modo offline ou reativar sua assinatura."
+        if reactivation else
+        "O modo offline e gratuito. Para usar dados online, e necessario assinar o programa."
+    )
+    trial = (
+        '<p><b>Oferta verificada:</b> 7 dias de teste gratis para novas assinaturas.</p>'
+        if seven_day_trial and not reactivation and checkout_url else ""
+    )
+    yes = (
+        f'<a href="{_html.escape(checkout_url, quote=True)}" rel="noopener noreferrer" '
+        f'style="display:inline-block;padding:12px 18px;border-radius:10px;background:#102033;color:#fff;font-weight:800">'
+        f'Sim, quero {verb} na Eduzz</a>'
+        if checkout_url else
+        '<div class="alert err">A oferta online ainda nao tem um checkout verificado. '
+        'Por seguranca, nao vamos encaminhar voce para um link de compra incerto.</div>'
+    )
+    body = f"""
+    <h1>Modo online requer assinatura ativa</h1>
+    <p>{explanation}</p>
+    {trial}
+    <p>Deseja {verb} o programa?</p>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+      {yes}
+      <a href="/" style="display:inline-block;padding:12px 18px;border-radius:10px;border:1px solid #cfd6e4;color:#102033;font-weight:800">Nao, continuar no offline</a>
+    </div>
+    <p class="hint" style="margin-top:18px">Visitar a pagina da Eduzz nao libera o modo online. O acesso depende da confirmacao da assinatura.</p>
+    """
+    return _layout("Assinatura do modo online", body)
 
 
 def render_online_beta_warning(

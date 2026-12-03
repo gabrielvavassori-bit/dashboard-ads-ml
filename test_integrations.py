@@ -907,9 +907,11 @@ class HTTPRouteTests(unittest.TestCase):
             home = response.read().decode()
         self.assertIn("Modo offline", home)
         self.assertNotIn("Abrir online beta", home)
+        self.assertIn('href="/online">Conhecer modo online</a>', home)
         with self.assertRaises(HTTPError) as online:
             urlopen(Request(f"{self.base_url}/online?confirmed=1", headers={"Cookie": cookie}), timeout=5)
         self.assertEqual(online.exception.code, 403)
+        self.assertIn("Nao, continuar no offline", online.exception.read().decode())
         online.exception.close()
 
         for path in ("/contas", "/ml-link/start", "/inteligencia-vendas", "/online/consolidado", "/api/promotions", "/api/finance-profile"):
@@ -2853,10 +2855,93 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertTrue("Modo offline" in home, "offline option not shown")
         self.assertTrue("assinatura ativa" in home, "subscription explanation missing")
         self.assertFalse("Abrir online beta" in home, "online option leaked")
+        self.assertIn('href="/online">Conhecer modo online</a>', home)
         for path in ("/online?confirmed=1", "/contas", "/ml-link/start", "/beta/authorize", "/api/promotions", "/api/finance-profile"):
             with self.subTest(path=path), self.assertRaises(HTTPError) as denied:
                 urlopen(Request(f"{self.base_url}{path}", headers={"Cookie": cookie}), timeout=5)
             self.assertEqual(denied.exception.code, 403)
+            if path.startswith("/online"):
+                self.assertIn("reativar", denied.exception.read().decode().lower())
+            denied.exception.close()
+
+    def test_checkout_choice_requires_verified_official_offer_and_never_promises_unverified_trial(self):
+        user_id = db.upsert_user_from_webhook(
+            email="checkout-expired-103@example.com", name="Cliente Vencido",
+            buyer_id="buyer-103", contract_id="contract-103", plan="ADS ML",
+            status="expired", expires_at=None,
+        )
+        token = auth.new_session_token()
+        db.create_session(user_id, token, "127.0.0.1", "tests")
+        cookie = f"{auth.SESSION_COOKIE}={token}"
+        official_url = "https://chk.eduzz.com/verified-offer-103"
+
+        def read_choice():
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(f"{self.base_url}/online?confirmed=1", headers={"Cookie": cookie}), timeout=5)
+            self.assertEqual(denied.exception.code, 403)
+            page = denied.exception.read().decode()
+            denied.exception.close()
+            return page
+
+        with patch.dict(os.environ, {
+            "EDUZZ_CHECKOUT_URL": official_url,
+            "EDUZZ_CHECKOUT_OFFER_VERIFIED": "",
+            "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": "1",
+        }):
+            page = read_choice()
+            self.assertIn("Nao, continuar no offline", page)
+            self.assertNotIn(official_url, page)
+            self.assertNotIn("7 dias de teste", page)
+
+        for invalid_url in (
+            "https://chk.eduzz.com.evil.example/offer",
+            "http://chk.eduzz.com/offer",
+            "https://chk.eduzz.com/",
+            "https://user:pass@chk.eduzz.com/offer",
+            "https://chk.eduzz.com:8443/offer",
+            "https://chk.eduzz.com/offer#fragment",
+        ):
+            with self.subTest(invalid_url=invalid_url), patch.dict(os.environ, {
+                "EDUZZ_CHECKOUT_URL": invalid_url,
+                "EDUZZ_CHECKOUT_OFFER_VERIFIED": "1",
+                "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": "1",
+            }):
+                page = read_choice()
+                self.assertNotIn(invalid_url, page)
+                self.assertIn("checkout verificado", page)
+
+        with patch.dict(os.environ, {
+            "EDUZZ_CHECKOUT_URL": official_url,
+            "EDUZZ_CHECKOUT_OFFER_VERIFIED": "1",
+            "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": "1",
+        }):
+            page = read_choice()
+            self.assertIn(f'href="{official_url}"', page)
+            self.assertIn("Sim, quero reativar na Eduzz", page)
+            self.assertNotIn("7 dias de teste", page)
+            with urlopen(Request(f"{self.base_url}/", headers={"Cookie": cookie}), timeout=5) as response:
+                self.assertIn("Usar uploads offline", response.read().decode())
+
+    def test_new_offline_customer_sees_trial_only_with_both_offer_proofs(self):
+        email = "checkout-free-103@example.com"
+        self.assertTrue(db.save_self_signup_token(email, "Cliente Gratuito", "signup-103", "127.0.0.1"))
+        self.assertTrue(db.redeem_self_signup_token("signup-103", auth.hash_password("SenhaSegura123!")))
+        user = db.get_user_by_email(email)
+        token = auth.new_session_token()
+        db.create_session(user["id"], token, "127.0.0.1", "tests")
+        cookie = f"{auth.SESSION_COOKIE}={token}"
+        env = {"EDUZZ_CHECKOUT_URL": "https://sun.eduzz.com/verified-offer-103", "EDUZZ_CHECKOUT_OFFER_VERIFIED": "1"}
+        with patch.dict(os.environ, {**env, "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": ""}):
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(f"{self.base_url}/online", headers={"Cookie": cookie}), timeout=5)
+            page = denied.exception.read().decode()
+            self.assertIn("Sim, quero assinar na Eduzz", page)
+            self.assertNotIn("7 dias de teste", page)
+            denied.exception.close()
+        with patch.dict(os.environ, {**env, "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": "1"}):
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(f"{self.base_url}/online", headers={"Cookie": cookie}), timeout=5)
+            self.assertIn("7 dias de teste gratis", denied.exception.read().decode())
             denied.exception.close()
 
     def test_canceled_eduzz_customer_keeps_existing_session_and_offline_login(self):
@@ -2869,6 +2954,11 @@ class HTTPRouteTests(unittest.TestCase):
             urlopen(Request(f"{self.base_url}/api/promotions", headers={"Cookie": old_cookie}), timeout=5)
         self.assertEqual(blocked.exception.code, 403)
         blocked.exception.close()
+        with self.assertRaises(HTTPError) as choice:
+            urlopen(Request(f"{self.base_url}/online", headers={"Cookie": old_cookie}), timeout=5)
+        self.assertEqual(choice.exception.code, 403)
+        self.assertIn("reativar", choice.exception.read().decode().lower())
+        choice.exception.close()
         request = Request(
             f"{self.base_url}/login",
             data=urlencode({"email": email, "password": "123456"}).encode(),
@@ -2885,6 +2975,10 @@ class HTTPRouteTests(unittest.TestCase):
             self.assertTrue("Abrir online beta" in response.read().decode())
         with urlopen(Request(f"{self.base_url}/contas", headers={"Cookie": active_cookie}), timeout=5) as response:
             self.assertEqual(response.status, 200)
+        with urlopen(Request(f"{self.base_url}/online", headers={"Cookie": active_cookie}), timeout=5) as response:
+            online_page = response.read().decode()
+        self.assertIn("Modo online beta", online_page)
+        self.assertNotIn("Modo online requer assinatura ativa", online_page)
         self.assertEqual(db.get_user_by_id(active_id)["status"], "active")
 
         manual_id = db.upsert_manual_user(
