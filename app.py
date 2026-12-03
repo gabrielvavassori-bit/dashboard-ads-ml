@@ -100,6 +100,68 @@ ML_LINK_ATTACH_SECRET = (
     or os.environ.get("DASH_ADS_INTERNAL_SECRET")
     or os.environ.get("COMPETITIVE_WORKER_SECRET", "")
 ).strip()
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
+RESET_EMAIL_FROM = os.environ.get("RESET_EMAIL_FROM", "").strip()
+
+
+def _send_password_reset_email(recipient: str, token: str) -> bool:
+    """A Resend acceptance is not proof of inbox delivery; never log the link."""
+    if not RESEND_API_KEY or not RESET_EMAIL_FROM or not APP_PUBLIC_URL.startswith("https://"):
+        return False
+    link = _absolute_app_url(f"/redefinir-senha?token={quote(token, safe='')}")
+    body = json.dumps({
+        "from": RESET_EMAIL_FROM,
+        "to": [recipient],
+        "subject": "Redefinir acesso ao Dash Ads",
+        "html": (
+            "<p>Para criar ou redefinir sua senha, abra este link de uso unico "
+            "(valido por 30 minutos):</p><p><a href=\""
+            + _html.escape(link, quote=True) + "\">Redefinir senha</a></p>"
+            "<p>Se voce nao solicitou isto, ignore esta mensagem.</p>"
+        ),
+    }).encode("utf-8")
+    request = Request("https://api.resend.com/emails", data=body, method="POST", headers={
+        "Authorization": f"Bearer {RESEND_API_KEY}",
+        "Content-Type": "application/json",
+        # Cloudflare rejects urllib's default Python-urllib user agent (1010).
+        # The same request from this service is accepted with this explicit UA.
+        "User-Agent": "curl/8.0",
+    })
+    try:
+        with urlopen(request, timeout=10) as response:
+            answer = json.load(response)
+            return response.status in (200, 201, 202) and bool(answer.get("id"))
+    except (HTTPError, URLError, TimeoutError, ValueError):
+        return False
+
+
+def _send_self_signup_email(recipient: str, token: str) -> bool:
+    """Send an address-verification link; provider acceptance is not delivery proof."""
+    if not RESEND_API_KEY or not RESET_EMAIL_FROM or not APP_PUBLIC_URL.startswith("https://"):
+        return False
+    link = _absolute_app_url(f"/ativar-conta?token={quote(token, safe='')}")
+    body = json.dumps({
+        "from": RESET_EMAIL_FROM,
+        "to": [recipient],
+        "subject": "Confirme seu cadastro no Dash Ads",
+        "html": (
+            "<p>Confirme seu e-mail e defina sua senha para usar o modo offline. "
+            "Este link e de uso unico e vale por 30 minutos:</p><p><a href=\""
+            + _html.escape(link, quote=True) + "\">Ativar conta</a></p>"
+            "<p>Se voce nao solicitou isto, ignore esta mensagem.</p>"
+        ),
+    }).encode("utf-8")
+    request = Request("https://api.resend.com/emails", data=body, method="POST", headers={
+        "Authorization": f"Bearer {RESEND_API_KEY}",
+        "Content-Type": "application/json",
+        "User-Agent": "curl/8.0",
+    })
+    try:
+        with urlopen(request, timeout=10) as response:
+            answer = json.load(response)
+            return response.status in (200, 201, 202) and bool(answer.get("id"))
+    except (HTTPError, URLError, TimeoutError, ValueError):
+        return False
 ONLINE_TZ = ZoneInfo("America/Sao_Paulo")
 ONLINE_CACHE_PENDING_PREFIX = "__ONLINE_CACHE_PENDING__:"
 ONLINE_CACHE_INTEGRITY_PREFIX = "__ONLINE_CACHE_INTEGRITY__:"
@@ -205,8 +267,28 @@ def _parse_multipart(handler):
 def _send_html(handler, html: str, status: int = 200, set_cookie: str | list[str] | tuple[str, ...] | None = None):
     html = _inject_admin_impersonation_banner(handler, html)
     data = html.encode("utf-8")
+    # The online dashboards embed large product tables.  Compress the exact
+    # same HTML before writing it to the socket so a slow client does not hold
+    # the only rendering slot while tens of MB are transferred.
+    accepts_gzip = False
+    for encoding in handler.headers.get("Accept-Encoding", "").split(","):
+        name, *parameters = encoding.strip().lower().split(";")
+        if name != "gzip":
+            continue
+        quality = next((part.strip()[2:] for part in parameters if part.strip().startswith("q=")), "1")
+        try:
+            accepts_gzip = float(quality) > 0
+        except ValueError:
+            accepts_gzip = False
+        break
+    compressed = accepts_gzip and len(data) >= 64 * 1024
+    if compressed:
+        data = gzip.compress(data, compresslevel=1)
     handler.send_response(status)
     handler.send_header("Content-Type", "text/html; charset=utf-8")
+    handler.send_header("Vary", "Accept-Encoding")
+    if compressed:
+        handler.send_header("Content-Encoding", "gzip")
     handler.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
     handler.send_header("Pragma", "no-cache")
     handler.send_header("X-Content-Type-Options", "nosniff")
@@ -1012,9 +1094,9 @@ def _strip_item_daily_series(data: dict) -> None:
 
 def _item_daily_payload(client: str, codes: list[str], date_from: str, date_to: str, partial: bool) -> dict:
     ids = ",".join(codes)
-    sales, _sc, sales_err = _sales_intelligence_fetch_daily_sales(client, date_from, date_to, ids)
-    ads, _ac, ads_err = _sales_intelligence_fetch_daily_ads(client, date_from, date_to, ids)
-    visits, _vc, visits_err = _sales_intelligence_fetch_daily_visits(client, date_from, date_to, ids)
+    sales, sales_coverage, sales_err = _sales_intelligence_fetch_daily_sales(client, date_from, date_to, ids)
+    ads, ads_coverage, ads_err = _sales_intelligence_fetch_daily_ads(client, date_from, date_to, ids)
+    visits, visits_coverage, visits_err = _sales_intelligence_fetch_daily_visits(client, date_from, date_to, ids)
     sources = {"sales": (sales, sales_err), "ads": (ads, ads_err), "visits": (visits, visits_err)}
     trace_id = secrets.token_hex(6)
     if sales_err or ads_err:
@@ -1023,7 +1105,21 @@ def _item_daily_payload(client: str, codes: list[str], date_from: str, date_to: 
         _trace_item_daily_response(client, codes, date_from, date_to, partial, sources, response)
         return response
     _by_date, series = _daily_series_by_item(sales, ads, visits, partial)
-    response = {"ok": True, "series": {code: series.get(code, []) for code in codes}, "trace_id": trace_id}
+    # The agent omits explicit-zero rows from the sparse financial series. Its
+    # exact, item-filtered daily receipts are required before the UI can render
+    # an absent row as zero. Do not infer coverage from HTTP 200 or row counts.
+    def verified_days(receipts):
+        return {day: receipt.get("complete") is True and not any(
+            receipt.get(key) for key in ("error", "erro", "errors", "source_errors", "coverage_error")
+        ) for day, receipt in receipts.items() if isinstance(receipt, dict)} if isinstance(receipts, dict) else {}
+
+    response = {"ok": True, "series": {code: series.get(code, []) for code in codes},
+                "coverage": {"sales": verified_days(sales_coverage),
+                             "ads": verified_days(ads_coverage),
+                             "visits": {code: receipt.get("complete") is True
+                                        for code, receipt in visits_coverage.items()
+                                        if isinstance(receipt, dict)}},
+                "trace_id": trace_id}
     _trace_item_daily_response(client, codes, date_from, date_to, partial, sources, response)
     return response
 
@@ -1340,6 +1436,7 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
             "priceStatus": price_status,
             "priceUpdatedAt": quote_at if quote_fresh else "",
             "code": code,
+            "salesRowPrimary": not sale_already_counted,
             "title": str(raw.get("title") or "").strip() or sale_title,
             "lastSaleDate": sale_last_date,
             "lastSaleSort": 0,
@@ -1488,6 +1585,32 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
         and str(returns_payload.get("date_from") or "") == latest_date_from
         and str(returns_payload.get("date_to") or "") == latest_date_to
     )
+    # Um recibo incompleto não certifica o total. Ainda assim, a coleta
+    # oficial pode ter observado devoluções nesta conta/janela exatas.
+    # Mostre-as separadamente como parciais, nunca como total ou taxa.
+    returns_observed = False
+    observed_amount = 0.0
+    observed_orders_count = 0
+    if (
+        not returns_available
+        and returns_payload.get("complete") is False
+        and returns_payload.get("cache_hit") is True
+        and returns_payload.get("read_only") is True
+        and returns_payload.get("source") == "mercado_livre_claims_returns_v2"
+        and str(returns_payload.get("date_from") or "") == latest_date_from
+        and str(returns_payload.get("date_to") or "") == latest_date_to
+        and str(returns_payload.get("observed_at") or "").strip()
+    ):
+        try:
+            amount = float(returns_payload["amount"])
+            count = int(returns_payload["returns_count"])
+            orders_count = int(returns_payload["returned_orders_count"])
+            if math.isfinite(amount) and amount > 0 and count > 0 and orders_count > 0:
+                returns_observed = True
+                observed_amount = amount
+                observed_orders_count = orders_count
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
     returns_amount = _number(returns_payload.get("amount")) if returns_available else 0.0
     returns_rate = (returns_amount / total_revenue) if returns_available and total_revenue else 0.0
     returns_orders_available = bool(
@@ -1507,6 +1630,9 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
     )
     returns_meta = {
         "available": returns_available,
+        "observedPartial": returns_observed,
+        "observedAmount": observed_amount if returns_observed else None,
+        "observedOrdersCount": observed_orders_count if returns_observed else None,
         "amount": returns_amount,
         "rate": returns_rate,
         "count": int(_number(returns_payload.get("returns_count"))) if returns_available else 0,
@@ -1566,6 +1692,8 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
         )
     if returns_available:
         notice += " Devolucoes: valor dos produtos com dinheiro reembolsado; o frete de retorno nao esta somado ao indicador."
+    elif returns_observed:
+        notice += " Devolucoes: ha valor e pedidos observados nesta coleta, mas o total ainda nao foi certificado; o detalhe pendente nao foi tratado como zero."
     else:
         notice += " A leitura oficial de devolucoes ainda nao ficou completa; os indicadores aparecem como N/D."
     return {
@@ -1579,6 +1707,9 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
             "adsDirectRevenue": total_ads_direct,
             "organicRevenue": total_organic,
             "returnsAvailable": returns_available,
+            "returnsObservedPartial": returns_observed,
+            "returnsObservedAmount": observed_amount if returns_observed else None,
+            "returnsObservedOrdersCount": observed_orders_count if returns_observed else None,
             "returnsAmount": returns_amount,
             "returnsRate": returns_rate,
             "returnsOrdersAvailable": returns_orders_available,
@@ -1922,11 +2053,71 @@ def _current_user(handler):
     if not is_admin_impersonation and auth.session_expired(sess["last_seen"]):
         db.delete_session(token)
         return None, None
-    if not is_admin_impersonation and not auth.user_is_active(sess):
+    user = db.get_user_by_id(sess["user_id"])
+    if not is_admin_impersonation and not auth.user_can_use_offline(user):
         return None, None
     db.touch_session(token)
-    user = db.get_user_by_id(sess["user_id"])
     return user, token
+
+
+def _offline_only_user(user) -> bool:
+    return bool(user and (user["access_origin"] == "self_service" or not auth.user_is_active(user)))
+
+
+def _verified_eduzz_checkout_url(url_key: str = "EDUZZ_CHECKOUT_URL", proof_key: str = "EDUZZ_CHECKOUT_OFFER_VERIFIED") -> str:
+    """Fail closed until the exact product offer is verified and configured."""
+    if os.environ.get(proof_key, "").strip() != "1":
+        return ""
+    candidate = os.environ.get(url_key, "").strip()
+    try:
+        parsed = urlparse(candidate)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in ("sun.eduzz.com", "chk.eduzz.com")
+            or parsed.port not in (None, 443)
+            or parsed.username or parsed.password or parsed.fragment
+            or not parsed.path.strip("/") or parsed.path.startswith("//")
+        ):
+            return ""
+    except ValueError:
+        return ""
+    return candidate
+
+
+def _online_only_path(path: str) -> bool:
+    return (
+        path == "/online" or path.startswith("/online/")
+        or path == "/contas" or path.startswith("/contas/")
+        or path == "/ml-link" or path.startswith("/ml-link/")
+        or path in ("/inteligencia-vendas", "/inteligencia-vendas/", "/teste", "/teste/", "/beta/authorize")
+        or path.startswith("/api/inteligencia/")
+        or path.startswith("/api/promotions")
+        or path in ("/api/finance-profile", "/api/governance/summary")
+    )
+
+
+def _block_offline_only_route(handler, path: str) -> bool:
+    if not _online_only_path(path):
+        return False
+    user, _ = _current_user(handler)
+    if not _offline_only_user(user):
+        return False
+    if path.startswith("/api/"):
+        _send_json(handler, {"ok": False, "error": "assinatura_online_necessaria"}, 403)
+    elif path == "/online" and handler.command == "GET" and auth.user_can_use_offline(user):
+        previous_eduzz_customer = user["access_origin"] in ("eduzz", "manual_promoted_eduzz")
+        checkout_url = (
+            _verified_eduzz_checkout_url("EDUZZ_REACTIVATION_CHECKOUT_URL", "EDUZZ_REACTIVATION_OFFER_VERIFIED")
+            if previous_eduzz_customer else _verified_eduzz_checkout_url()
+        )
+        _send_html(handler, templates.render_online_subscription_choice(
+            user["access_origin"],
+            checkout_url,
+            not previous_eduzz_customer and os.environ.get("EDUZZ_SEVEN_DAY_TRIAL_VERIFIED", "").strip() == "1",
+        ), 403)
+    else:
+        _send_html(handler, templates.render_error_page("O modo online nao esta liberado para esta conta. O modo offline continua disponivel."), 403)
+    return True
 
 
 def _current_ml_account(user, token):
@@ -1967,7 +2158,7 @@ def _current_demo_account(handler):
 
 
 def _beta_access_allowed(user) -> bool:
-    if not user:
+    if not user or not auth.user_is_active(user):
         return False
     beta_enabled = user["beta_enabled"] if "beta_enabled" in user.keys() else None
     if beta_enabled is not None:
@@ -3260,6 +3451,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = url.path
         try:
+            if _block_offline_only_route(self, path):
+                return
             if path == "/healthz":
                 _send_json(self, {"ok": True, "revision": os.environ.get("RENDER_GIT_COMMIT", "")[:12]})
                 return
@@ -3401,6 +3594,29 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/cadastrar":
                 _send_html(self, templates.render_register())
                 return
+            if path == "/cadastro":
+                _send_html(self, templates.render_self_signup())
+                return
+            if path == "/ativar-conta":
+                signup_token = (parse_qs(url.query or "").get("token", [""])[0] or "").strip()
+                _send_html(self, templates.render_self_signup_activation(signup_token, db.self_signup_token_valid(signup_token)))
+                return
+            if path == "/redefinir-senha":
+                reset_token = (parse_qs(url.query or "").get("token", [""])[0] or "").strip()
+                _send_html(self, templates.render_password_reset(reset_token, valid=db.password_reset_token_valid(reset_token)))
+                return
+            if path == "/internal/ml-link/intent":
+                supplied = self.headers.get("X-Internal-Secret", "")
+                if not ML_LINK_ATTACH_SECRET or not supplied or not secrets.compare_digest(supplied, ML_LINK_ATTACH_SECRET):
+                    _send_json(self, {"ok": False}, 401)
+                    return
+                bridge_state = (parse_qs(url.query or "").get("bridge_state", [""])[0] or "").strip()
+                row = db.get_ml_link_state(bridge_state) if bridge_state else None
+                if not row or row["expires_at"] < db.now() or row["used_at"]:
+                    _send_json(self, {"ok": False}, 404)
+                    return
+                _send_json(self, {"ok": True, "mode": row["mode"], "expected_client_id": row["expected_client_id"], "expected_ml_user_id": row["expected_ml_user_id"]})
+                return
             if path == "/admin/login":
                 _send_html(self, templates.render_admin_login())
                 return
@@ -3469,6 +3685,9 @@ class Handler(BaseHTTPRequestHandler):
                         user["ml_link_label"] = ""
                         user["ml_link_detail"] = ""
                     users.append(user)
+                usage_stats = db.usage_stats_for_users(user["id"] for user in users)
+                for user in users:
+                    user["usage"] = usage_stats.get(user["id"], {})
                 info = (qs.get("info", [""])[0] or "")
                 recovery_view = _admin_integrity_recovery_view(users)
                 demo_context = auth.get_demo_context(_get_cookies(self).get(auth.DEMO_COOKIE))
@@ -3504,6 +3723,7 @@ class Handler(BaseHTTPRequestHandler):
                         linked_client_name=linked_name,
                         sales_enabled=_sales_access_allowed(user),
                         account_count=len(links),
+                        offline_only=_offline_only_user(user),
                     ),
                 )
                 return
@@ -3715,7 +3935,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 import consolidated_dashboard
                 import gc
-                projections, failures = [], []
+                projections, failures, delivered_account_ids = [], [], []
                 for account_id in sorted(selected_ids):
                     link = permitted[account_id]
                     with _online_dashboard_semaphore:
@@ -3729,6 +3949,7 @@ class Handler(BaseHTTPRequestHandler):
                         _attach_official_account_metrics(dashboard_data, (link["client_id"] or "").strip(),
                                                          period["dateFrom"], period["dateTo"])
                         projections.append(consolidated_dashboard.project_account(link, dashboard_data))
+                        delivered_account_ids.append(account_id)
                         del dashboard_data
                         gc.collect()
                     else:
@@ -3737,6 +3958,8 @@ class Handler(BaseHTTPRequestHandler):
                     links, selected_ids, period, projections, failures,
                     view=qs.get("view", ["hibrida"])[0], page=page,
                 ))
+                for account_id in delivered_account_ids:
+                    db.record_user_usage(user["id"], "online", token, account_id)
                 return
             if path == "/online":
                 demo_link, demo_cookie_present = _current_demo_account(self)
@@ -3859,6 +4082,8 @@ class Handler(BaseHTTPRequestHandler):
                         "csrfToken": promotion_csrf,
                     }
                     _send_html(self, render_dashboard(dashboard_data))
+                if not is_demo:
+                    db.record_user_usage(user["id"], "online", token, link["id"])
                 return
             if path in ("/teste", "/teste/"):
                 self._beta_entry()
@@ -3878,9 +4103,20 @@ class Handler(BaseHTTPRequestHandler):
                 if slot_number < 1 or slot_number > int(user["ml_slot_limit"] or 1):
                     _send_html(self, templates.render_error_page("Este slot ainda nao foi liberado pelo administrador."), 403)
                     return
+                mode = str(qs.get("mode", ["new"])[0] or "new").strip()
+                if mode not in {"new", "reconnect", "replace"}:
+                    _send_html(self, templates.render_error_page("Modo de vinculo invalido."), 400)
+                    return
+                existing = db.get_ml_account_by_slot(user["id"], slot_number)
+                if (mode == "new" and existing) or (mode in {"reconnect", "replace"} and not existing):
+                    _send_html(self, templates.render_error_page("O estado deste slot mudou. Atualize a pagina."), 409)
+                    return
                 bridge_state = f"mlink-{secrets.token_hex(16)}"
                 db.save_ml_link_state(
                     bridge_state, user["id"], return_to=return_to, slot_number=slot_number,
+                    mode=mode,
+                    expected_client_id=str(existing["client_id"] or "") if existing else "",
+                    expected_ml_user_id=str(existing["ml_user_id"] or "") if existing else "",
                 )
                 connect_url = (
                     f"{AGENTE_ML_BASE_URL}/conectar-conta?"
@@ -3898,12 +4134,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not bridge_state:
                     _redirect(self, "/?info=ativacao-invalida")
                     return
+                state_row = db.get_ml_link_state(bridge_state)
+                if state_row and state_row["user_id"] != user["id"]:
+                    _send_html(self, templates.render_error_page("A vinculacao desta conta nao pertence a sua sessao atual."), 403)
+                    return
                 state_row = db.consume_ml_link_state(bridge_state)
                 if not state_row:
                     _send_html(self, templates.render_error_page("Nao consegui concluir a vinculacao da conta Mercado Livre."), 400)
-                    return
-                if state_row["user_id"] != user["id"]:
-                    _send_html(self, templates.render_error_page("A vinculacao desta conta nao pertence a sua sessao atual."), 403)
                     return
                 account = db.get_ml_account_by_slot(user["id"], state_row["slot_number"])
                 if account:
@@ -3932,6 +4169,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = url.path
         try:
+            if _block_offline_only_route(self, path):
+                return
             if path in ("/api/promotions/preview", "/api/promotions/confirm"):
                 user, token = _current_user(self)
                 if not user:
@@ -4005,6 +4244,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/cadastrar":
                 self._post_register()
+                return
+            if path == "/cadastro":
+                self._post_self_signup()
+                return
+            if path == "/ativar-conta":
+                self._post_self_signup_activation()
+                return
+            if path == "/redefinir-senha":
+                self._post_password_reset()
                 return
             if path == "/gerar":
                 self._post_gerar()
@@ -4119,7 +4367,7 @@ class Handler(BaseHTTPRequestHandler):
             db.log_audit(user["id"] if user else None, "login.fail", email, _client_ip(self))
             _send_html(self, templates.render_login("Email ou senha invalidos.", email=email, return_to=return_to), 401)
             return
-        if not auth.user_is_active(user):
+        if not auth.user_can_use_offline(user):
             db.log_audit(user["id"], "login.inactive", user["status"], _client_ip(self))
             _send_html(self, templates.render_login(
                 "Sua assinatura nao esta ativa. Verifique seu pagamento na Eduzz ou fale com o suporte.", email=email, return_to=return_to
@@ -4128,53 +4376,103 @@ class Handler(BaseHTTPRequestHandler):
         token = auth.new_session_token()
         db.create_session(user["id"], token, _client_ip(self), self.headers.get("User-Agent", "")[:200])
         db.log_audit(user["id"], "login.ok", "", _client_ip(self))
-        _redirect(self, return_to, set_cookie=auth.make_set_cookie(token))
+        _redirect(self, "/" if _offline_only_user(user) else return_to, set_cookie=auth.make_set_cookie(token))
 
     def _post_register(self):
         form = _parse_form(self)
         email = (form.get("email", "") or "").strip().lower()
-        password = form.get("password", "") or ""
-        password2 = form.get("password2", "") or ""
-        if not email or not password:
-            _send_html(self, templates.render_register("Preencha todos os campos.", email=email), 400)
-            return
-        if password != password2:
-            _send_html(self, templates.render_register("As senhas nao conferem.", email=email), 400)
-            return
-        if len(password) < 6:
-            _send_html(self, templates.render_register("A senha precisa ter pelo menos 6 caracteres.", email=email), 400)
+        if not email or "@" not in email or len(email) > 254:
+            _send_html(self, templates.render_register("Informe um email valido.", email=email), 400)
             return
         user = db.get_user_by_email(email)
-        if not user:
-            _send_html(self, templates.render_register(
-                "Nao encontramos esse email. Use exatamente o mesmo email da sua compra na Eduzz.", email=email
-            ), 404)
+        if user and auth.user_can_use_offline(user):
+            token = secrets.token_urlsafe(32)
+            if not db.save_password_reset_token(user["id"], token):
+                _send_html(self, templates.render_register("Limite de solicitacoes atingido. Tente novamente mais tarde.", email=email), 429)
+                return
+            if not _send_password_reset_email(email, token):
+                db.cancel_password_reset_token(token)
+                db.log_audit(user["id"], "password_reset.send_failed", "", _client_ip(self))
+                _send_html(self, templates.render_register("O envio do email esta indisponivel. Nenhuma senha foi alterada.", email=email), 503)
+                return
+            db.log_audit(user["id"], "password_reset.accepted_by_provider", "", _client_ip(self))
+        _send_html(self, templates.render_register(info="Se a conta estiver apta ao acesso offline, o link foi solicitado ao provedor de email. Confira a caixa de entrada e spam."))
+
+    def _post_self_signup(self):
+        form = _parse_form(self)
+        name = (form.get("name", "") or "").strip()
+        email = (form.get("email", "") or "").strip().lower()
+        phone_raw = (form.get("phone", "") or "").strip()
+        cnpj_raw = (form.get("cnpj", "") or "").strip()
+        phone = re.sub(r"\D", "", phone_raw)
+        cnpj = re.sub(r"[^A-Za-z0-9]", "", cnpj_raw).upper()
+        if not name or len(name) > 100 or not email or "@" not in email or len(email) > 254:
+            _send_html(self, templates.render_self_signup("Informe nome e email validos.", name=name, email=email, phone=phone_raw, cnpj=cnpj_raw), 400)
             return
-        if not auth.user_is_active(user):
-            _send_html(self, templates.render_register(
-                "Sua assinatura nao esta ativa no momento. Verifique seu pagamento na Eduzz.", email=email
-            ), 403)
+        if (phone_raw and (not re.fullmatch(r"[\d\s()+.\-]+", phone_raw) or len(phone) not in (10, 11))) or (cnpj_raw and (not re.fullmatch(r"[A-Za-z\d\s./\-]+", cnpj_raw) or len(cnpj) != 14 or not cnpj[-2:].isdigit())):
+            _send_html(self, templates.render_self_signup("Informe telefone e CNPJ validos ou deixe os campos opcionais vazios.", name=name, email=email, phone=phone_raw, cnpj=cnpj_raw), 400)
             return
-        if user["password_hash"]:
-            _send_html(self, templates.render_register(
-                "Ja existe uma senha cadastrada para esse email. Use a tela de login. "
-                "Se voce esqueceu sua senha, fale com o suporte para resetar.", email=email
-            ), 409)
+        token = secrets.token_urlsafe(32)
+        if db.save_self_signup_token(email, name, token, _client_ip(self), phone=phone, cnpj=cnpj):
+            if not _send_self_signup_email(email, token):
+                db.cancel_self_signup_token(token)
+                db.log_audit(None, "self_signup.send_failed", "", _client_ip(self))
+        _send_html(self, templates.render_self_signup(
+            info="Se o endereco puder ser cadastrado, verifique seu email para confirmar a conta. Se o link nao chegar, tente novamente mais tarde."
+        ))
+
+    def _post_self_signup_activation(self):
+        form = _parse_form(self)
+        token = str(form.get("token") or "").strip()
+        password = form.get("password", "") or ""
+        password2 = form.get("password2", "") or ""
+        if not db.self_signup_token_valid(token):
+            _send_html(self, templates.render_self_signup_activation(token, False), 400)
+            return
+        if password != password2:
+            db.record_self_signup_attempt(token)
+            _send_html(self, templates.render_self_signup_activation(
+                token, db.self_signup_token_valid(token), "As senhas nao conferem."
+            ), 400)
+            return
+        try:
+            password_hash = auth.hash_password(password)
+        except ValueError as exc:
+            db.record_self_signup_attempt(token)
+            _send_html(self, templates.render_self_signup_activation(
+                token, db.self_signup_token_valid(token), str(exc)
+            ), 400)
+            return
+        if not db.redeem_self_signup_token(token, password_hash):
+            _send_html(self, templates.render_self_signup_activation(token, False), 400)
+            return
+        _send_html(self, templates.render_login(info="Conta ativada. Entre para usar o modo offline."))
+
+    def _post_password_reset(self):
+        form = _parse_form(self)
+        token = str(form.get("token") or "").strip()
+        password = form.get("password", "") or ""
+        password2 = form.get("password2", "") or ""
+        if not db.password_reset_token_valid(token):
+            _send_html(self, templates.render_password_reset(token, False), 400)
+            return
+        if password != password2:
+            db.record_password_reset_attempt(token)
+            _send_html(self, templates.render_password_reset(token, db.password_reset_token_valid(token), "As senhas nao conferem."), 400)
             return
         try:
             pwd_hash = auth.hash_password(password)
         except ValueError as exc:
-            _send_html(self, templates.render_register(str(exc), email=email), 400)
+            db.record_password_reset_attempt(token)
+            _send_html(self, templates.render_password_reset(token, db.password_reset_token_valid(token), str(exc)), 400)
             return
-        db.set_password(user["id"], pwd_hash)
-        db.log_audit(user["id"], "register.ok", "", _client_ip(self))
-        # ja loga o cliente
-        token = auth.new_session_token()
-        db.create_session(user["id"], token, _client_ip(self), self.headers.get("User-Agent", "")[:200])
-        _redirect(self, "/", set_cookie=auth.make_set_cookie(token))
+        if not db.redeem_password_reset_token(token, pwd_hash):
+            _send_html(self, templates.render_password_reset(token, False), 400)
+            return
+        _send_html(self, templates.render_login(info="Senha redefinida. Entre novamente; as sessoes anteriores foram encerradas."))
 
     def _post_gerar(self):
-        user, _ = _current_user(self)
+        user, token = _current_user(self)
         if not user:
             _redirect(self, "/login")
             return
@@ -4191,6 +4489,7 @@ class Handler(BaseHTTPRequestHandler):
                     str(exc),
                     linked_client_name=linked_name,
                     sales_enabled=_sales_access_allowed(user),
+                    offline_only=_offline_only_user(user),
                 ),
                 400,
             )
@@ -4206,6 +4505,7 @@ class Handler(BaseHTTPRequestHandler):
                     "Envie os dois arquivos: planilha de vendas e relatorio de publicidade.",
                     linked_client_name=linked_name,
                     sales_enabled=_sales_access_allowed(user),
+                    offline_only=_offline_only_user(user),
                 ),
                 400,
             )
@@ -4221,7 +4521,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     dashboard_data = build_data(sales_path, ads_path)
                     link = db.get_active_ml_link_for_user(user["id"])
-                    if link and (link["client_id"] or "").strip():
+                    if not _offline_only_user(user) and link and (link["client_id"] or "").strip():
                         dashboard_data["onlineBeta"] = _build_online_beta_payload(
                             dashboard_data,
                             client=(link["client_id"] or "").strip(),
@@ -4235,6 +4535,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
         db.log_audit(user["id"], "dashboard.ok", "", _client_ip(self))
         _send_html(self, dashboard)
+        db.record_user_usage(user["id"], "offline", token)
 
     def _post_internal_ml_link_attach(self):
         if not ML_LINK_ATTACH_SECRET:
@@ -4262,23 +4563,23 @@ class Handler(BaseHTTPRequestHandler):
         if not bridge_state:
             _send_json(self, {"ok": False, "message": "bridge_state obrigatorio"}, 400)
             return
-        state_row = db.get_ml_link_state(bridge_state)
-        if not state_row or state_row["expires_at"] < db.now():
-            _send_json(self, {"ok": False, "message": "bridge_state expirado ou inexistente"}, 400)
+        client_id = str(payload.get("client_id") or "").strip()
+        ml_user_id = str(payload.get("ml_user_id") or "").strip()
+        if not client_id or not ml_user_id:
+            _send_json(self, {"ok": False, "message": "identidade ML obrigatoria"}, 400)
             return
-        account_id = db.upsert_user_ml_link(
-            state_row["user_id"],
-            client_id=str(payload.get("client_id") or "").strip(),
-            ml_user_id=str(payload.get("ml_user_id") or "").strip(),
-            nickname=str(payload.get("nickname") or "").strip(),
-            official_store=str(payload.get("official_store") or "").strip(),
-            advertiser_id=str(payload.get("advertiser_id") or "").strip(),
-            seller_id=str(payload.get("seller_id") or "").strip(),
-            site_id=str(payload.get("site_id") or "").strip(),
-            status="active",
-            slot_number=state_row["slot_number"],
-        )
-        db.mark_ml_link_state_attached(bridge_state)
+        try:
+            account_id, state_row = db.attach_ml_link_from_state(
+                bridge_state, client_id=client_id, ml_user_id=ml_user_id,
+                nickname=str(payload.get("nickname") or "").strip(),
+                official_store=str(payload.get("official_store") or "").strip(),
+                advertiser_id=str(payload.get("advertiser_id") or "").strip(),
+                seller_id=str(payload.get("seller_id") or "").strip(),
+                site_id=str(payload.get("site_id") or "").strip(), status="active",
+            )
+        except ValueError as exc:
+            _send_json(self, {"ok": False, "message": str(exc)}, 409)
+            return
         db.log_audit(state_row["user_id"], "ml_link.ok", str(payload.get("client_id") or ""), _client_ip(self))
         beta_synced = _sync_beta_user_if_enabled(state_row["user_id"])
         _send_json(self, {
@@ -4650,9 +4951,21 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, IndexError):
             _send_html(self, templates.render_error_page("ID invalido."), 400)
             return
-        db.reset_user_password(user_id)
-        db.log_audit(user_id, "admin.reset_password", admin["email"], _client_ip(self))
-        _redirect(self, "/admin?info=Senha%20resetada%20com%20sucesso")
+        user = db.get_user_by_id(user_id)
+        if not user or not user["email"]:
+            _send_html(self, templates.render_error_page("Cliente ou email cadastrado nao encontrado."), 404)
+            return
+        token = secrets.token_urlsafe(32)
+        if not db.save_password_reset_token(user_id, token):
+            _send_html(self, templates.render_error_page("Limite de solicitacoes atingido. Nenhuma senha foi alterada."), 429)
+            return
+        if not _send_password_reset_email(user["email"], token):
+            db.cancel_password_reset_token(token)
+            db.log_audit(user_id, "admin.password_reset.send_failed", "", _client_ip(self))
+            _send_html(self, templates.render_error_page("O provedor de email nao aceitou a mensagem. Nenhuma senha foi alterada."), 503)
+            return
+        db.log_audit(user_id, "admin.password_reset.accepted_by_provider", "", _client_ip(self))
+        _redirect(self, "/admin?info=Link%20solicitado%20ao%20provedor%20de%20email%3B%20confirme%20a%20entrega")
 
     def _post_admin_manual_access(self):
         admin, _ = _current_admin(self)
@@ -4797,7 +5110,7 @@ class Handler(BaseHTTPRequestHandler):
             # Se o usuario estava vencido, manter expires_at antigo continua bloqueando no login.
             db.set_user_access_window(user_id, status="active", expires_at=None)
         else:
-            db.set_user_status(user_id, new_status)
+            db.set_user_admin_status(user_id, new_status)
         db.log_audit(user_id, f"admin.set_status:{new_status}", admin["email"], _client_ip(self))
         _sync_beta_user_if_enabled(user_id)
         _redirect(self, f"/admin?info=Status%20alterado%20para%20{new_status}")

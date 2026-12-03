@@ -466,6 +466,50 @@
   "file_globs": ["app.py", "gerar_dashboard_ads_ml.py", "test_operational_availability.py", "test_promotions_guide_lookup.py"],
   "invariant": "Preco de MLB sem SKU exige cotacao oficial com origem e horario recentes, inclusive quando veio da coleta principal; sem ela, N/D. Familia/UPID preserva leitura propria. Margem bruta usa custo conhecido e atribuicao comprovada; quando vendas sao apenas do MLB, so usa media se todos os SKUs da variacao possuem o mesmo custo, nunca atribui vendas arbitrariamente ao SKU de referencia.",
   "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_operational_availability.OperationalAvailabilityTests.test_legacy_multi_sku_price_requires_fresh_quote_and_family_is_unchanged", "test_promotions_guide_lookup.PromotionsGuideLookupTests.test_historical_gross_profit_uses_saved_sku_cost_without_attributing_mlb_sales_to_variation"], "blocking": true}]
+},
+{
+  "id": "REGRESSION-079",
+  "title": "Reconexao ML e reset de senha preservam identidade e prova de posse",
+  "severity": "CRITICA",
+  "components": ["mercado_livre_oauth", "client_link", "password_reset"],
+  "domains": ["oauth", "client_isolation", "account_access"],
+  "tags": ["existing_client", "same_ml_user", "atomic_link", "single_use_reset", "no_email_only_password"] ,
+  "file_globs": ["app.py", "db.py", "templates.py", "test_integrations.py"],
+  "invariant": "Reconexao nao cria conta duplicada nem troca usuario ML; vinculo e consumo do state sao atomicos. Reset administrativo exige prova de posse por link curto de uso unico enviado ao email cadastrado, limita tentativas e invalida sessoes; falha de envio nunca declara sucesso.",
+  "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_integrations.HTTPRouteTests.test_internal_ml_link_attach_and_finish_flow", "test_integrations.HTTPRouteTests.test_reconnect_rejects_wrong_ml_identity_without_replacing_slot", "test_integrations.HTTPRouteTests.test_ml_attach_rolls_back_slot_when_state_commit_fails", "test_integrations.HTTPRouteTests.test_password_reset_is_single_use_expires_and_invalidates_sessions", "test_integrations.HTTPRouteTests.test_password_reset_invalid_attempts_lock_link", "test_integrations.HTTPRouteTests.test_password_reset_http_flow_changes_login_and_invalidates_old_session", "test_integrations.PasswordResetEmailTransportTests.test_resend_request_uses_accepted_user_agent"], "blocking": true}]
+},
+{
+  "id": "REGRESSION-089",
+  "title": "Importacao offline preserva periodo, colunas e valores de origem",
+  "severity": "ALTA",
+  "components": ["offline_import", "offline_dashboard"],
+  "domains": ["dash_ads_offline", "financial_reporting"],
+  "tags": ["source_fidelity", "no_invented_revenue", "period_alignment", "ads_only_spend", "legacy_multisku", "ctr_ads_coverage", "unallocated_bundle_revenue"],
+  "file_globs": ["gerar_dashboard_ads_ml.py", "test_offline_import.py", ".github/workflows/critical-regressions.yml"],
+  "invariant": "No modo offline, o cabecalho real dos dois XLSX e validado; mudanca desconhecida falha explicitamente. Vendas fora dos dois limites do periodo Ads nao entram na comparacao. Receita zero informada permanece zero; receita sem MLB e linhas sem receita ficam identificadas como lacuna, sem atribuicao arbitraria aos filhos de um pacote. SKU de MLB multivariacao e apenas referencia; investimento Ads sem linha de venda participa do KPI sem certificar venda zero. CTR Ads abaixo de 3% exige pelo menos 1.000 impressoes patrocinadas e cliques completos; ausencia de metrica fica N/D. A visao informa que os arquivos sao indicativos e nao comprovam cobertura diaria nem atualizacao ao vivo.",
+  "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_offline_import"], "blocking": true}]
+},
+{
+  "id": "REGRESSION-090",
+  "title": "Offline Eduzz vencido sem reabrir bloqueio administrativo ou misturar clientes",
+  "severity": "CRITICA",
+  "components": ["authentication", "offline_dashboard", "eduzz_access"],
+  "domains": ["client_access", "client_isolation"],
+  "tags": ["expired_subscription", "billing_cancellation", "admin_block", "offline_only"],
+  "file_globs": ["auth.py", "app.py", "db.py", "templates.py", "test_integrations.py"],
+  "invariant": "Cliente Eduzz vencido ou cancelado conserva login e geracao offline; rotas online e contas ML permanecem bloqueadas. Bloqueio administrativo explicito prevalece sobre qualquer callback Eduzz e impede inclusive offline. Migracao distingue cancelamento antigo de bloqueio administrativo e falha fechada quando a origem da suspensao e desconhecida. A oferta de online nao concede acesso por si: checkout exige destino Eduzz e produto verificados, e teste gratis so aparece com prova da oferta. Ex-assinante nunca recebe o link promocional de novos clientes; reativacao exige oferta propria sem trial verificada.",
+  "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_integrations.OfflineAccessMigrationTests", "test_integrations.HTTPRouteTests.test_expired_eduzz_customer_can_log_in_offline_but_not_open_online", "test_integrations.HTTPRouteTests.test_canceled_eduzz_customer_keeps_existing_session_and_offline_login", "test_integrations.HTTPRouteTests.test_active_eduzz_customer_keeps_online_options_and_manual_suspension_stays_blocked", "test_integrations.HTTPRouteTests.test_admin_suspension_blocks_eduzz_offline_even_after_billing_callback", "test_integrations.HTTPRouteTests.test_expired_eduzz_customer_generates_offline_with_linked_account_without_online_cache", "test_integrations.HTTPRouteTests.test_expired_eduzz_customer_can_request_password_reset_for_offline_access", "test_integrations.HTTPRouteTests.test_checkout_choice_requires_verified_official_offer_and_never_promises_unverified_trial", "test_integrations.HTTPRouteTests.test_new_offline_customer_sees_trial_only_with_both_offer_proofs"], "blocking": true}]
+},
+{
+  "id": "REGRESSION-091",
+  "title": "Promocao Eduzz preserva identidade e ordem dos eventos",
+  "severity": "CRITICA",
+  "components": ["eduzz_access", "authentication", "webhook_reconciliation"],
+  "domains": ["client_isolation", "client_access"],
+  "tags": ["self_signup", "buyer_identity", "contract_identity", "event_order", "offline_preserved"],
+  "file_globs": ["db.py", "webhook.py", "eduzz_api.py", "auth.py", "test_integrations.py"],
+  "invariant": "Cadastro autonomo confirmado pode ser promovido apenas por evento Eduzz assinado e elegivel, preservando o mesmo usuario e senha. IDs de comprador ou contrato de outro usuario nunca alteram essa conta. Cancelamento de contrato antigo, fatura sem prova de perda do contrato, evento fora de ordem ou cadastro sem vinculo nao revogam assinatura atual; recibos registram a recusa sem dados pessoais. Expiracao comprovada bloqueia online e preserva offline.",
+  "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_integrations.IntegrationTests.test_confirmed_self_signup_is_promoted_by_signed_paid_event_without_duplicate", "test_integrations.IntegrationTests.test_older_revocation_cannot_downgrade_newer_paid_event", "test_integrations.IntegrationTests.test_newer_expiration_blocks_online_without_removing_user", "test_integrations.IntegrationTests.test_conflicting_eduzz_identity_is_recorded_without_cross_account_changes", "test_integrations.IntegrationTests.test_old_contract_revocation_does_not_cancel_new_contract", "test_integrations.IntegrationTests.test_revocation_cannot_block_unbound_offline_signup", "test_integrations.IntegrationTests.test_undated_event_cannot_switch_contract", "test_integrations.IntegrationTests.test_invoice_expired_without_contract_loss_does_not_revoke_paid_subscription"], "blocking": true}]
 }
 ]
 }

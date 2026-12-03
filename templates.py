@@ -24,7 +24,7 @@ def _layout(title: str, body: str, extra_head: str = "") -> str:
               letter-spacing:.04em; margin-bottom:18px; }}
     p  {{ color:#475467; margin:0 0 16px; }}
     label {{ display:block; font-weight:700; margin:16px 0 6px; font-size:14px; }}
-    input[type=email], input[type=password], input[type=text] {{
+    input[type=email], input[type=password], input[type=text], input[type=tel] {{
       width:100%; padding:12px 14px; border:1px solid #cfd6e4; border-radius:10px;
       font-size:15px; background:#fff;
     }}
@@ -70,7 +70,7 @@ def render_login(error: str = "", info: str = "", email: str = "", return_to: st
     info_html = f'<div class="alert ok">{_html.escape(info)}</div>' if info else ""
     body = f"""
     <h1>Entrar</h1>
-    <p>Acesse com o email da sua compra na Eduzz e a sua senha.</p>
+    <p>Acesse com seu email e senha.</p>
     {err_html}{info_html}
     <form method="post" action="/login">
       <input type="hidden" name="return_to" value="{_html.escape(return_to)}">
@@ -81,31 +81,80 @@ def render_login(error: str = "", info: str = "", email: str = "", return_to: st
       <button type="submit">Entrar</button>
     </form>
     <p class="hint" style="margin-top:18px">
-      Primeira vez? <a href="/cadastrar">Crie sua senha</a><br>
-      Esqueceu a senha? Entre em contato com o suporte.
+      Nao tem conta? <a href="/cadastro">Criar conta gratuita para o modo offline</a><br>
+      Comprou pela Eduzz e ainda nao criou senha? <a href="/cadastrar">Solicite um link</a><br>
+      Esqueceu a senha? <a href="/cadastrar">Solicite um link para redefini-la</a>.
     </p>
     """
     return _layout("Entrar", body)
 
 
-def render_register(error: str = "", email: str = "") -> str:
+def render_register(error: str = "", email: str = "", info: str = "") -> str:
     err_html = f'<div class="alert err">{_html.escape(error)}</div>' if error else ""
+    info_html = f'<div class="alert ok">{_html.escape(info)}</div>' if info else ""
     body = f"""
-    <h1>Criar senha de acesso</h1>
-    <p>Use o mesmo email que voce informou na compra da Eduzz. So conseguimos criar uma senha para emails com assinatura ativa.</p>
-    {err_html}
+    <h1>Criar ou redefinir senha</h1>
+    <p>Enviaremos um link de uso unico ao email cadastrado. Conhecer o endereco nao permite criar uma senha.</p>
+    {err_html}{info_html}
     <form method="post" action="/cadastrar">
       <label>Email da compra</label>
       <input type="email" name="email" required value="{_html.escape(email)}" autocomplete="email">
-      <label>Nova senha (minimo 6 caracteres)</label>
-      <input type="password" name="password" required minlength="6" autocomplete="new-password">
-      <label>Confirme a senha</label>
-      <input type="password" name="password2" required minlength="6" autocomplete="new-password">
-      <button type="submit">Criar senha</button>
+      <button type="submit">Enviar link</button>
     </form>
     <p class="hint" style="margin-top:18px"><a href="/login">Voltar para entrar</a></p>
     """
     return _layout("Cadastrar", body)
+
+
+def render_self_signup(error: str = "", name: str = "", email: str = "", info: str = "",
+                       phone: str = "", cnpj: str = "") -> str:
+    err_html = f'<div class="alert err">{_html.escape(error)}</div>' if error else ""
+    info_html = f'<div class="alert ok">{_html.escape(info)}</div>' if info else ""
+    body = f"""
+    <h1>Criar conta gratuita</h1>
+    <p>Confirme seu e-mail para criar uma senha e usar o modo offline. Este cadastro nao libera dados online nem vincula uma conta Mercado Livre.</p>
+    {err_html}{info_html}
+    <form method="post" action="/cadastro">
+      <label>Nome</label><input type="text" name="name" required maxlength="100" value="{_html.escape(name, quote=True)}" autocomplete="name">
+      <label>Email</label><input type="email" name="email" required maxlength="254" value="{_html.escape(email, quote=True)}" autocomplete="email">
+      <label>Telefone (opcional)</label><input type="tel" name="phone" maxlength="20" value="{_html.escape(phone, quote=True)}" autocomplete="tel" inputmode="tel">
+      <label>CNPJ (opcional)</label><input type="text" name="cnpj" maxlength="18" value="{_html.escape(cnpj, quote=True)}" autocapitalize="characters">
+      <p class="hint">Telefone e CNPJ sao opcionais. Use o mesmo e-mail caso assine pela Eduzz depois.</p>
+      <button type="submit">Enviar link de confirmacao</button>
+    </form>
+    <p class="hint" style="margin-top:18px"><a href="/login">Ja tenho conta</a></p>
+    """
+    return _layout("Criar conta gratuita", body)
+
+
+def render_self_signup_activation(token: str, valid: bool, error: str = "") -> str:
+    if not valid:
+        return _layout("Ativar conta", '<h1>Link invalido ou expirado</h1><p>Solicite outro link em <a href="/cadastro">Criar conta gratuita</a>.</p>')
+    err_html = f'<div class="alert err">{_html.escape(error)}</div>' if error else ""
+    body = f"""
+    <h1>Confirmar cadastro</h1>{err_html}
+    <form method="post" action="/ativar-conta">
+      <input type="hidden" name="token" value="{_html.escape(token, quote=True)}">
+      <label>Senha</label><input type="password" name="password" required minlength="6" autocomplete="new-password">
+      <label>Confirme a senha</label><input type="password" name="password2" required minlength="6" autocomplete="new-password">
+      <button type="submit">Definir senha e ativar conta</button>
+    </form>"""
+    return _layout("Ativar conta", body)
+
+
+def render_password_reset(token: str, valid: bool, error: str = "") -> str:
+    if not valid:
+        return _layout("Redefinir senha", '<h1>Link invalido ou expirado</h1><p>Solicite outro link na <a href="/cadastrar">pagina de acesso</a>.</p>')
+    err_html = f'<div class="alert err">{_html.escape(error)}</div>' if error else ""
+    body = f"""
+    <h1>Redefinir senha</h1>{err_html}
+    <form method="post" action="/redefinir-senha">
+      <input type="hidden" name="token" value="{_html.escape(token, quote=True)}">
+      <label>Nova senha</label><input type="password" name="password" required minlength="6" autocomplete="new-password">
+      <label>Confirme a senha</label><input type="password" name="password2" required minlength="6" autocomplete="new-password">
+      <button type="submit">Salvar nova senha</button>
+    </form>"""
+    return _layout("Redefinir senha", body)
 
 
 def render_ml_account_selector(user_name: str, accounts, selected_account_id=None, return_to: str = "/", slot_limit: int = 1) -> str:
@@ -130,7 +179,7 @@ def render_ml_account_selector(user_name: str, accounts, selected_account_id=Non
         replacement_html = (
             f'<div class="hint">Substituicao bloqueada ate {time.strftime("%d/%m/%Y", time.localtime(locked_until))}.</div>'
             if locked_until > int(time.time()) else
-            f'<a href="/ml-link/start?slot={slot_number}&amp;return_to={_html.escape(return_to, quote=True)}" style="font-size:13px">Substituir conta via OAuth</a>'
+            f'<a href="/ml-link/start?slot={slot_number}&amp;mode=reconnect&amp;return_to={_html.escape(return_to, quote=True)}" style="font-size:13px">Reconectar esta conta via OAuth</a>'
         )
         cards.append(f"""
         <form method="post" action="/contas/select" style="border:1px solid {'#1e5fbf' if selected else '#d9e1ec'};border-radius:12px;padding:16px;margin-top:12px">
@@ -154,7 +203,7 @@ def render_ml_account_selector(user_name: str, accounts, selected_account_id=Non
     return _layout("Selecionar conta", body)
 
 
-def render_app_shell(user_name: str, version: str, error: str = "", linked_client_name: str = "", sales_enabled: bool = True, account_count: int = 0) -> str:
+def render_app_shell(user_name: str, version: str, error: str = "", linked_client_name: str = "", sales_enabled: bool = True, account_count: int = 0, offline_only: bool = False) -> str:
     """Tela principal apos login - formulario de upload dos arquivos."""
     err_html = f'<div class="alert err">{_html.escape(error)}</div>' if error else ""
     extra_css = """
@@ -191,6 +240,30 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
       <b>Modo online em fase de testes.</b> Os dados ainda podem apresentar divergencias e nao devem ser tratados como 100% confiaveis sem validacao manual.
     </div>
     """
+    if offline_only:
+        linked_html = '<div class="hint">O modo offline continua disponivel. O modo online exige assinatura ativa.</div>'
+        beta_warning = ""
+    consolidated_link = (
+        '<div style="margin-top:12px"><a class="secondary" href="/online/consolidado">Abrir visão consolidada das contas</a></div>'
+        if account_count > 1 else ""
+    )
+    online_cards = """
+      <div class="mode-card">
+        <h3>Modo online</h3>
+        <p>Quer usar os dados da conta Mercado Livre? Consulte as opcoes de assinatura sem perder seu acesso offline.</p>
+        <a class="primary" href="/online">Conhecer modo online</a>
+      </div>""" if offline_only else f"""
+      <div class="mode-card">
+        <h3>Inteligencia de Vendas</h3>
+        <p>Abre o modulo de leitura comercial por SKU e MLB usando a mesma conta, o mesmo login e o mesmo vinculo Mercado Livre.</p>
+        {sales_card}
+      </div>
+      <div class="mode-card">
+        <h3>Modo online beta</h3>
+        <p>Abre o painel online usando a conta Mercado Livre vinculada. Se ainda nao existir vinculo, a ativacao com OAuth comeca automaticamente. Antes de seguir, o sistema exibe um alerta de beta e de possivel divergencia.</p>
+        <a class="primary" href="/online">Abrir online beta</a>
+        {consolidated_link}
+      </div>"""
     body = f"""
     <div class="topbar">
       <div>
@@ -208,17 +281,7 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
     {linked_html}
     {beta_warning}
     <div class="modebar">
-      <div class="mode-card">
-        <h3>Inteligencia de Vendas</h3>
-        <p>Abre o modulo de leitura comercial por SKU e MLB usando a mesma conta, o mesmo login e o mesmo vinculo Mercado Livre.</p>
-        {sales_card}
-      </div>
-      <div class="mode-card">
-        <h3>Modo online beta</h3>
-        <p>Abre o painel online usando a conta Mercado Livre vinculada. Se ainda nao existir vinculo, a ativacao com OAuth comeca automaticamente. Antes de seguir, o sistema exibe um alerta de beta e de possivel divergencia.</p>
-        <a class="primary" href="/online">Abrir online beta</a>
-        {'<div style="margin-top:12px"><a class="secondary" href="/online/consolidado">Abrir visão consolidada das contas</a></div>' if account_count > 1 else ''}
-      </div>
+      {online_cards}
       <div class="mode-card">
         <h3>Modo offline</h3>
         <p>Use dois XLSX: vendas + publicidade. Ideal para validacao manual, comparacao e cenarios sem conta vinculada.</p>
@@ -241,6 +304,44 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
     </div>
     """
     return _layout("Painel", body, extra_head)
+
+
+def render_online_subscription_choice(access_origin: str, checkout_url: str = "", seven_day_trial: bool = False) -> str:
+    """Oferta apenas informativa; nunca libera dados online por visitar o checkout."""
+    reactivation = access_origin in ("eduzz", "manual_promoted_eduzz")
+    verb = "renovar sua assinatura" if reactivation else "assinar"
+    explanation = (
+        "Sua assinatura Eduzz nao esta ativa. Voce pode continuar usando o modo offline ou renovar sua assinatura."
+        if reactivation else
+        "O modo offline e gratuito. Para usar dados online, e necessario assinar o programa."
+    )
+    trial = (
+        '<p><b>Oferta verificada:</b> 7 dias de teste gratis para novas assinaturas.</p>'
+        if seven_day_trial and not reactivation and checkout_url else ""
+    )
+    yes = (
+        f'<a href="{_html.escape(checkout_url, quote=True)}" rel="noopener noreferrer" '
+        f'style="display:inline-block;padding:12px 18px;border-radius:10px;background:#102033;color:#fff;font-weight:800">'
+        f'Sim, quero {verb} na Eduzz</a>'
+        if checkout_url else
+        ('<div class="alert err">A reativacao ainda nao tem uma oferta propria verificada. '
+         'O checkout promocional para novas assinaturas nao sera usado para ex-assinantes.</div>'
+         if reactivation else
+         '<div class="alert err">A oferta online ainda nao tem um checkout verificado. '
+         'Por seguranca, nao vamos encaminhar voce para um link de compra incerto.</div>')
+    )
+    body = f"""
+    <h1>Modo online requer assinatura ativa</h1>
+    <p>{explanation}</p>
+    {trial}
+    <p>{'Deseja renovar sua assinatura?' if reactivation else 'Deseja assinar o programa?'}</p>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+      {yes}
+      <a href="/" style="display:inline-block;padding:12px 18px;border-radius:10px;border:1px solid #cfd6e4;color:#102033;font-weight:800">Nao, continuar no offline</a>
+    </div>
+    <p class="hint" style="margin-top:18px">Visitar a pagina da Eduzz nao libera o modo online. O acesso depende da confirmacao da assinatura.</p>
+    """
+    return _layout("Assinatura do modo online", body)
 
 
 def render_online_beta_warning(
@@ -432,13 +533,27 @@ def render_admin_users(users, query: str = "", info: str = "", recovery_view: di
         except Exception:
             return "-"
 
+    def fmt_usage_ts(ts):
+        return time.strftime("%d/%m/%Y %H:%M UTC", time.gmtime(int(ts))) if ts else "-"
+
     rows = []
     for u in users:
         status = u["status"] or "pending"
         plan = (u["plan"] or "")[:30]
         has_pwd = "sim" if u["password_hash"] else "nao"
+        usage = u.get("usage") or {}
+        usage_html = (
+            f'<b>Offline:</b> {int(usage.get("offline_30d") or 0)} &nbsp; '
+            f'<b>Online:</b> {int(usage.get("online_30d") or 0)}'
+            f'<div style="font-size:11px;color:#667085;margin-top:4px">'
+            f'Último offline: {fmt_usage_ts(usage.get("last_offline_at"))}<br>'
+            f'Último online: {fmt_usage_ts(usage.get("last_online_at"))}</div>'
+        )
         origin = u["access_origin"] or "eduzz"
-        if origin == "manual":
+        if origin == "self_service":
+            origin_label = '<span class="pill pending">Cadastro proprio</span>'
+            origin_note = '<div style="font-size:12px;color:#974b00">Acesso gratuito ao modo offline</div>'
+        elif origin == "manual":
             origin_label = '<span class="pill pending">Manual</span>'
             origin_note = '<div style="font-size:12px;color:#974b00">Acesso de teste / cortesia</div>'
         elif origin == "manual_promoted_eduzz":
@@ -522,6 +637,7 @@ def render_admin_users(users, query: str = "", info: str = "", recovery_view: di
           <td>{origin_label}{origin_note}<div style="margin-top:6px">{beta_label}</div><div style="margin-top:6px">{sales_label}</div></td>
           <td><span class="pill {status}">{status}</span></td>
           <td>{_html.escape(plan)}</td>
+          <td>{usage_html}</td>
           <td>{fmt_ts(u['expires_at'])}</td>
           <td>{has_pwd}</td>
           <td>{fmt_ts(u['created_at'])}</td>
@@ -685,10 +801,10 @@ def render_admin_users(users, query: str = "", info: str = "", recovery_view: di
     </div>
     <table>
       <thead>
-        <tr><th>Email/Nome</th><th>Origem</th><th>Status</th><th>Plano</th><th>Expira em</th><th>Senha?</th><th>Criado</th><th>Acoes</th></tr>
+        <tr><th>Email/Nome</th><th>Origem</th><th>Status</th><th>Plano</th><th>Uso (30 dias UTC)</th><th>Expira em</th><th>Senha?</th><th>Criado</th><th>Acoes</th></tr>
       </thead>
       <tbody>
-        {''.join(rows) if rows else '<tr><td colspan="8" style="text-align:center;color:#667085;padding:24px">Nenhum cliente encontrado.</td></tr>'}
+        {''.join(rows) if rows else '<tr><td colspan="9" style="text-align:center;color:#667085;padding:24px">Nenhum cliente encontrado.</td></tr>'}
       </tbody>
     </table>
     """

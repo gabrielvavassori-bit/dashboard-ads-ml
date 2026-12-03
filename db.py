@@ -40,11 +40,15 @@ CREATE TABLE IF NOT EXISTS users (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     email             TEXT NOT NULL UNIQUE COLLATE NOCASE,
     name              TEXT,
+    phone             TEXT,
+    cnpj              TEXT,
     eduzz_buyer_id    TEXT,
     eduzz_contract_id TEXT,
+    eduzz_event_at    INTEGER,                          -- ultimo evento de assinatura aplicado (epoch ms)
     access_origin     TEXT NOT NULL DEFAULT 'eduzz',
     plan              TEXT,
     status            TEXT NOT NULL DEFAULT 'pending',  -- pending | active | suspended | refunded | expired
+    admin_access_blocked INTEGER NOT NULL DEFAULT 0,   -- bloqueio explicito; independe da Eduzz
     beta_enabled      INTEGER DEFAULT NULL,             -- NULL = allowlist, 1 = liberado, 0 = bloqueado
     sales_enabled     INTEGER NOT NULL DEFAULT 1,       -- 1 = inteligencia de vendas liberada, 0 = bloqueada
     expires_at        INTEGER,                          -- timestamp unix; NULL = sem expiração
@@ -68,6 +72,20 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id        INTEGER NOT NULL,
+    mode           TEXT NOT NULL CHECK(mode IN ('offline','online')),
+    account_id     INTEGER,
+    session_digest TEXT,
+    utc_date       TEXT NOT NULL,
+    occurred_at    INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_usage_events_user_time ON usage_events(user_id, occurred_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_online_once
+    ON usage_events(user_id, account_id, session_digest, utc_date) WHERE mode='online';
 
 CREATE TABLE IF NOT EXISTS webhook_events (
     event_id     TEXT PRIMARY KEY,
@@ -145,8 +163,39 @@ CREATE TABLE IF NOT EXISTS ml_link_states (
     created_at  INTEGER NOT NULL,
     attached_at INTEGER,
     used_at     INTEGER,
+    mode        TEXT NOT NULL DEFAULT 'new',
+    expected_client_id TEXT NOT NULL DEFAULT '',
+    expected_ml_user_id TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    used_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS self_signup_tokens (
+    token_hash TEXT PRIMARY KEY,
+    email TEXT NOT NULL COLLATE NOCASE,
+    name TEXT NOT NULL,
+    phone TEXT,
+    cnpj TEXT,
+    ip_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    used_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_self_signup_email_created
+    ON self_signup_tokens(email, created_at);
+CREATE INDEX IF NOT EXISTS idx_self_signup_ip_created
+    ON self_signup_tokens(ip_hash, created_at);
 
 CREATE TABLE IF NOT EXISTS admins (
     email         TEXT PRIMARY KEY COLLATE NOCASE,
@@ -319,6 +368,33 @@ def init_db():
                          ELSE 'manual'
                        END"""
                 )
+            if "phone" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN phone TEXT")
+            if "cnpj" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN cnpj TEXT")
+            if "eduzz_event_at" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN eduzz_event_at INTEGER")
+            signup_columns = {row["name"] for row in conn.execute("PRAGMA table_info(self_signup_tokens)")}
+            if "phone" not in signup_columns:
+                conn.execute("ALTER TABLE self_signup_tokens ADD COLUMN phone TEXT")
+            if "cnpj" not in signup_columns:
+                conn.execute("ALTER TABLE self_signup_tokens ADD COLUMN cnpj TEXT")
+            if "admin_access_blocked" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN admin_access_blocked INTEGER NOT NULL DEFAULT 0")
+                # Preserve administratively suspended legacy accounts. Billing-only
+                # suspensions have an explicit webhook/reconciliation audit trail.
+                conn.execute("""UPDATE users SET admin_access_blocked=1
+                    WHERE COALESCE((SELECT CASE WHEN action IN (
+                        'admin.set_status:suspended', 'admin.set_status:expired',
+                        'admin.set_status:refunded', 'admin.set_status:pending') THEN 1 ELSE 0 END
+                        FROM audit_log WHERE user_id=users.id
+                        AND (action LIKE 'admin.set_status:%' OR action LIKE 'admin.grant_access:%')
+                        ORDER BY id DESC LIMIT 1), 0)=1
+                      OR (status='suspended' AND NOT EXISTS (
+                        SELECT 1 FROM audit_log WHERE user_id=users.id
+                        AND (action='eduzz.reconcile_suspended'
+                          OR action='webhook.contract_suspended'
+                          OR (action LIKE 'webhook.%' AND detail='suspended'))))""")
             if "beta_enabled" not in user_columns:
                 conn.execute("ALTER TABLE users ADD COLUMN beta_enabled INTEGER DEFAULT NULL")
             if "sales_enabled" not in user_columns:
@@ -355,6 +431,12 @@ def init_db():
                 conn.execute("ALTER TABLE ml_link_states ADD COLUMN attached_at INTEGER")
             if "slot_number" not in ml_state_columns:
                 conn.execute("ALTER TABLE ml_link_states ADD COLUMN slot_number INTEGER NOT NULL DEFAULT 1")
+            for column in ("mode", "expected_client_id", "expected_ml_user_id"):
+                if column not in ml_state_columns:
+                    default = "new" if column == "mode" else ""
+                    conn.execute(
+                        f"ALTER TABLE ml_link_states ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'"
+                    )
             session_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(sessions)")
             }
@@ -676,6 +758,37 @@ def upsert_intelligence_finance_cache(user_id, client_id, profile, rows):
 
 # ---------- USERS ----------
 
+class EduzzIdentityConflict(ValueError):
+    """A identidade Eduzz recebida nao corresponde ao cadastro existente."""
+
+
+class EduzzStaleEvent(ValueError):
+    """Um evento antigo ou sem data nao pode substituir um estado datado."""
+
+
+def _eduzz_identity_guard(conn, row, email, buyer_id, contract_id, *, allow_new_contract):
+    """Confere IDs sem usar correspondencia aproximada de nome ou e-mail."""
+    for field, incoming in (("eduzz_buyer_id", buyer_id), ("eduzz_contract_id", contract_id)):
+        if incoming:
+            other = conn.execute(
+                f"SELECT id FROM users WHERE {field}=? AND id<>?",
+                (incoming, row["id"] if row else -1),
+            ).fetchone()
+            if other:
+                raise EduzzIdentityConflict("eduzz_id_owned_by_another_user")
+    if row:
+        if row["eduzz_buyer_id"] and buyer_id != row["eduzz_buyer_id"]:
+            raise EduzzIdentityConflict("buyer_id_mismatch")
+        if row["eduzz_contract_id"] and contract_id != row["eduzz_contract_id"]:
+            if not allow_new_contract:
+                raise EduzzIdentityConflict("contract_id_mismatch")
+
+
+def _eduzz_event_guard(row, event_at):
+    if row and row["eduzz_event_at"] is not None:
+        if event_at is None or event_at <= row["eduzz_event_at"]:
+            raise EduzzStaleEvent("older_or_undated_event")
+
 def upsert_user_from_webhook(
     email: str,
     name: str,
@@ -684,15 +797,25 @@ def upsert_user_from_webhook(
     plan: str,
     status: str,
     expires_at,
+    event_at=None,
 ):
     """Cria ou atualiza um usuário a partir de um evento da Eduzz."""
     email = (email or "").strip().lower()
     if not email:
         return None
+    buyer_id = str(buyer_id or "").strip()
+    contract_id = str(contract_id or "").strip()
+    if not buyer_id or not contract_id:
+        raise EduzzIdentityConflict("missing_buyer_or_contract_id")
     conn = get_conn()
     try:
-        cur = conn.execute("SELECT id, access_origin FROM users WHERE email=?", (email,))
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute("SELECT * FROM users WHERE email=?", (email,))
         row = cur.fetchone()
+        _eduzz_identity_guard(conn, row, email, buyer_id, contract_id, allow_new_contract=True)
+        if row and row["eduzz_contract_id"] and row["eduzz_contract_id"] != contract_id and event_at is None:
+            raise EduzzStaleEvent("undated_contract_change")
+        _eduzz_event_guard(row, event_at)
         ts = now()
         if row:
             access_origin = "manual_promoted_eduzz" if row["access_origin"] == "manual" else "eduzz"
@@ -701,23 +824,62 @@ def upsert_user_from_webhook(
                    SET name=COALESCE(?, name),
                        eduzz_buyer_id=COALESCE(?, eduzz_buyer_id),
                        eduzz_contract_id=COALESCE(?, eduzz_contract_id),
+                       eduzz_event_at=COALESCE(?, eduzz_event_at),
                        access_origin=?,
                        plan=COALESCE(?, plan),
                        status=?,
                        expires_at=?,
+                       beta_enabled=CASE WHEN access_origin='self_service' THEN NULL ELSE beta_enabled END,
+                       sales_enabled=CASE WHEN access_origin='self_service' THEN 1 ELSE sales_enabled END,
                        updated_at=?
                    WHERE id=?""",
-                (name, buyer_id, contract_id, access_origin, plan, status, expires_at, ts, row["id"]),
+                (name, buyer_id, contract_id, event_at, access_origin, plan, status, expires_at, ts, row["id"]),
             )
-            return row["id"]
+            user_id = row["id"]
         else:
             cur = conn.execute(
                 """INSERT INTO users
-                   (email, name, eduzz_buyer_id, eduzz_contract_id, access_origin, plan, status, expires_at, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (email, name, buyer_id, contract_id, "eduzz", plan, status, expires_at, ts, ts),
+                   (email, name, eduzz_buyer_id, eduzz_contract_id, eduzz_event_at, access_origin, plan, status, expires_at, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (email, name, buyer_id, contract_id, event_at, "eduzz", plan, status, expires_at, ts, ts),
             )
-            return cur.lastrowid
+            user_id = cur.lastrowid
+        conn.execute("COMMIT")
+        return user_id
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def revoke_user_from_webhook(email, buyer_id, contract_id, status, event_at=None):
+    """Revoga somente a assinatura atual, nunca outra conta ou contrato."""
+    email = (email or "").strip().lower()
+    buyer_id = str(buyer_id or "").strip()
+    contract_id = str(contract_id or "").strip()
+    if not email or not buyer_id or not contract_id:
+        raise EduzzIdentityConflict("missing_buyer_or_contract_id")
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+        if not row:
+            conn.execute("COMMIT")
+            return None
+        if not row["eduzz_buyer_id"] or not row["eduzz_contract_id"]:
+            raise EduzzIdentityConflict("subscription_not_bound")
+        _eduzz_identity_guard(conn, row, email, buyer_id, contract_id, allow_new_contract=False)
+        _eduzz_event_guard(row, event_at)
+        conn.execute(
+            "UPDATE users SET status=?, eduzz_event_at=COALESCE(?, eduzz_event_at), updated_at=? WHERE id=?",
+            (status, event_at, now(), row["id"]),
+        )
+        conn.execute("COMMIT")
+        return row["id"]
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 
@@ -959,6 +1121,7 @@ def upsert_user_ml_link(
     slot_number: int = 1,
     admin_granted: bool = False,
     allow_replacement: bool = False,
+    _conn=None,
 ):
     slot_number = int(slot_number or 1)
     if slot_number < 1 or slot_number > 5:
@@ -966,7 +1129,7 @@ def upsert_user_ml_link(
     client_id = (client_id or "").strip()
     if not client_id:
         raise ValueError("client_id obrigatorio")
-    conn = get_conn()
+    conn = _conn or get_conn()
     try:
         ts = now()
         user = conn.execute(
@@ -1085,7 +1248,8 @@ def upsert_user_ml_link(
                 )
         return account_id
     finally:
-        conn.close()
+        if _conn is None:
+            conn.close()
 
 
 def mark_user_ml_link_disconnected(user_id: int, account_id=None):
@@ -1135,6 +1299,73 @@ def list_all_users():
         conn.close()
 
 
+def record_user_usage(user_id: int, mode: str, session_token: str, account_id=None, occurred_at=None) -> bool:
+    """Registra somente uso real; online e unico por sessao/conta/dia UTC."""
+    if mode not in ("offline", "online") or not session_token:
+        return False
+    if mode == "online" and not account_id:
+        return False
+    ts = now() if occurred_at is None else int(occurred_at)
+    utc_date = time.strftime("%Y-%m-%d", time.gmtime(ts))
+    digest = hashlib.sha256(session_token.encode("utf-8")).hexdigest() if mode == "online" else None
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        session = conn.execute(
+            "SELECT user_id, impersonated_by_admin FROM sessions WHERE token=?",
+            (session_token,),
+        ).fetchone()
+        if not session or session["user_id"] != int(user_id) or session["impersonated_by_admin"]:
+            conn.execute("COMMIT")
+            return False
+        if mode == "online" and not conn.execute(
+            "SELECT 1 FROM user_ml_accounts WHERE id=? AND user_id=? AND status='active'",
+            (int(account_id), int(user_id)),
+        ).fetchone():
+            conn.execute("COMMIT")
+            return False
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO usage_events
+               (user_id, mode, account_id, session_digest, utc_date, occurred_at)
+               VALUES (?,?,?,?,?,?)""",
+            (int(user_id), mode, int(account_id) if mode == "online" else None, digest, utc_date, ts),
+        )
+        conn.execute("COMMIT")
+        return cur.rowcount == 1
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def usage_stats_for_users(user_ids, *, as_of=None):
+    """Janela movel de 30x24h UTC; ultimos usos sao all-time."""
+    ids = sorted({int(value) for value in user_ids})
+    if not ids:
+        return {}
+    cutoff = (now() if as_of is None else int(as_of)) - 30 * 86400
+    placeholders = ",".join("?" for _ in ids)
+    result = {user_id: {"offline_30d": 0, "online_30d": 0,
+                        "last_offline_at": None, "last_online_at": None} for user_id in ids}
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            f"""SELECT user_id, mode,
+                       SUM(CASE WHEN occurred_at>=? THEN 1 ELSE 0 END) AS count_30d,
+                       MAX(occurred_at) AS last_at
+                FROM usage_events WHERE user_id IN ({placeholders})
+                GROUP BY user_id, mode""",
+            (cutoff, *ids),
+        ).fetchall()
+        for row in rows:
+            result[row["user_id"]][f'{row["mode"]}_30d'] = int(row["count_30d"] or 0)
+            result[row["user_id"]][f'last_{row["mode"]}_at'] = row["last_at"]
+        return result
+    finally:
+        conn.close()
+
+
 def set_password(user_id: int, password_hash: str):
     conn = get_conn()
     try:
@@ -1159,6 +1390,19 @@ def set_user_status(user_id: int, status: str, expires_at=None):
                 "UPDATE users SET status=?, expires_at=?, updated_at=? WHERE id=?",
                 (status, expires_at, now(), user_id),
             )
+    finally:
+        conn.close()
+
+
+def set_user_admin_status(user_id: int, status: str, expires_at=None):
+    """Administrative suspension survives later billing callbacks until admin lifts it."""
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE users SET status=?, expires_at=COALESCE(?, expires_at), "
+            "admin_access_blocked=?, updated_at=? WHERE id=?",
+            (status, expires_at, 1, now(), user_id),
+        )
     finally:
         conn.close()
 
@@ -1226,6 +1470,208 @@ def reset_user_password(user_id: int):
         conn.close()
 
 
+def save_self_signup_token(email: str, name: str, token: str, ip: str, ttl_seconds: int = 1800,
+                           phone: str = "", cnpj: str = "") -> bool:
+    """Reserve an email-verification link without creating a login-capable user."""
+    email = email.strip().lower()
+    ip_hash = hashlib.sha256((ip or "unknown").encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    ts = now()
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
+                conn.execute("ROLLBACK")
+                return False
+            recent_email = conn.execute(
+                "SELECT COUNT(*) FROM self_signup_tokens WHERE email=? AND created_at>?",
+                (email, ts - 3600),
+            ).fetchone()[0]
+            # A forwarded IP may be caller-controlled or shared by a whole proxy/NAT.
+            # Bound total provider sends without letting that header decide eligibility.
+            recent_total = conn.execute(
+                "SELECT COUNT(*) FROM self_signup_tokens WHERE created_at>?",
+                (ts - 3600,),
+            ).fetchone()[0]
+            if recent_email >= 3 or recent_total >= 100:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                "INSERT INTO self_signup_tokens(token_hash,email,name,phone,cnpj,ip_hash,expires_at,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (digest, email, name, phone or None, cnpj or None, ip_hash, ts + ttl_seconds, ts),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+
+def cancel_self_signup_token(token: str) -> None:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE self_signup_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL", (now(), digest))
+    finally:
+        conn.close()
+
+
+def self_signup_token_valid(token: str) -> bool:
+    if not token:
+        return False
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT expires_at,used_at,attempts FROM self_signup_tokens WHERE token_hash=?", (digest,)
+        ).fetchone()
+        return bool(row and row["used_at"] is None and row["expires_at"] >= now() and row["attempts"] < 5)
+    finally:
+        conn.close()
+
+
+def record_self_signup_attempt(token: str) -> None:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        conn.execute(
+            """UPDATE self_signup_tokens SET attempts=attempts+1
+               WHERE token_hash=? AND used_at IS NULL AND expires_at>=? AND attempts<5""",
+            (digest, now()),
+        )
+    finally:
+        conn.close()
+
+
+def redeem_self_signup_token(token: str, password_hash: str) -> bool:
+    """Atomically claim the verified address and activate an offline-only user."""
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM self_signup_tokens WHERE token_hash=?", (digest,)).fetchone()
+            if not row or row["used_at"] is not None or row["expires_at"] < now() or row["attempts"] >= 5:
+                conn.execute("ROLLBACK")
+                return False
+            if conn.execute("SELECT 1 FROM users WHERE email=?", (row["email"],)).fetchone():
+                conn.execute("ROLLBACK")
+                return False
+            ts = now()
+            cur = conn.execute(
+                """INSERT INTO users
+                   (email,name,phone,cnpj,access_origin,plan,status,beta_enabled,sales_enabled,expires_at,password_hash,created_at,updated_at)
+                   VALUES (?,?,?,?,'self_service','offline_free','active',0,0,NULL,?,?,?)""",
+                (row["email"], row["name"], row["phone"], row["cnpj"], password_hash, ts, ts),
+            )
+            conn.execute("UPDATE self_signup_tokens SET used_at=?,phone=NULL,cnpj=NULL WHERE email=? AND used_at IS NULL", (ts, row["email"]))
+            conn.execute(
+                "INSERT INTO audit_log (user_id,action,detail,ip,created_at) VALUES (?,?,?,?,?)",
+                (cur.lastrowid, "self_signup.verified", "", "", ts),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+
+def save_password_reset_token(user_id: int, token: str, ttl_seconds: int = 1800) -> bool:
+    """Stores only a digest; at most three requests per account per hour."""
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    ts = now()
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            recent = conn.execute(
+                "SELECT COUNT(*) FROM password_reset_tokens WHERE user_id=? AND created_at>?",
+                (user_id, ts - 3600),
+            ).fetchone()[0]
+            if recent >= 3:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                "INSERT INTO password_reset_tokens(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+                (digest, user_id, ts + ttl_seconds, ts),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+
+def cancel_password_reset_token(token: str) -> None:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE password_reset_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL", (now(), digest))
+    finally:
+        conn.close()
+
+
+def password_reset_token_valid(token: str) -> bool:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT expires_at,used_at,attempts FROM password_reset_tokens WHERE token_hash=?", (digest,)
+        ).fetchone()
+        return bool(row and row["used_at"] is None and row["expires_at"] >= now() and row["attempts"] < 5)
+    finally:
+        conn.close()
+
+
+def record_password_reset_attempt(token: str) -> None:
+    """Count invalid form submissions without logging or storing the raw token."""
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        conn.execute(
+            """UPDATE password_reset_tokens SET attempts=attempts+1
+               WHERE token_hash=? AND used_at IS NULL AND expires_at>=? AND attempts<5""",
+            (digest, now()),
+        )
+    finally:
+        conn.close()
+
+
+def redeem_password_reset_token(token: str, password_hash: str) -> bool:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM password_reset_tokens WHERE token_hash=?", (digest,)).fetchone()
+            if not row or row["used_at"] is not None or row["expires_at"] < now() or row["attempts"] >= 5:
+                conn.execute("ROLLBACK")
+                return False
+            ts = now()
+            conn.execute("UPDATE password_reset_tokens SET attempts=attempts+1,used_at=? WHERE token_hash=?", (ts, digest))
+            conn.execute("UPDATE users SET password_hash=?,updated_at=? WHERE id=?", (password_hash, ts, row["user_id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (row["user_id"],))
+            conn.execute("UPDATE password_reset_tokens SET used_at=? WHERE user_id=? AND used_at IS NULL", (ts, row["user_id"]))
+            conn.execute(
+                "INSERT INTO audit_log (user_id, action, detail, ip, created_at) VALUES (?,?,?,?,?)",
+                (row["user_id"], "password_reset.redeemed", "", "", ts),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+
 # ---------- SESSIONS ----------
 
 def create_session(
@@ -1287,7 +1733,7 @@ def get_session(token: str):
             (token,),
         )
         cur = conn.execute(
-            """SELECT s.*, u.email, u.name, u.status, u.expires_at, u.password_hash
+            """SELECT s.*, u.email, u.name, u.status, u.expires_at, u.password_hash, u.admin_access_blocked
                FROM sessions s JOIN users u ON u.id = s.user_id
                WHERE s.token=?""",
             (token,),
@@ -1332,7 +1778,8 @@ def set_user_access_window(user_id: int, status: str = "active", expires_at=None
     conn = get_conn()
     try:
         conn.execute(
-            "UPDATE users SET status=?, expires_at=?, plan=COALESCE(?, plan), updated_at=? WHERE id=?",
+            "UPDATE users SET status=?, expires_at=?, plan=COALESCE(?, plan), "
+            "admin_access_blocked=0, updated_at=? WHERE id=?",
             (status, expires_at, plan or None, now(), user_id),
         )
     finally:
@@ -1448,7 +1895,12 @@ def save_ml_link_state(
     return_to: str = "/online",
     ttl_seconds: int = 900,
     slot_number: int = 1,
+    mode: str = "new",
+    expected_client_id: str = "",
+    expected_ml_user_id: str = "",
 ):
+    if mode not in {"new", "reconnect", "replace"}:
+        raise ValueError("modo de vinculo invalido")
     state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
     conn = get_conn()
     try:
@@ -1456,9 +1908,11 @@ def save_ml_link_state(
         conn.execute("DELETE FROM ml_link_states WHERE expires_at < ?", (ts,))
         conn.execute(
             """INSERT OR REPLACE INTO ml_link_states
-               (state_hash, user_id, slot_number, return_to, expires_at, created_at, attached_at, used_at)
-               VALUES (?,?,?,?,?,?,NULL,NULL)""",
-            (state_hash, user_id, int(slot_number), return_to or "/online", ts + ttl_seconds, ts),
+               (state_hash, user_id, slot_number, return_to, expires_at, created_at,
+                attached_at, used_at, mode, expected_client_id, expected_ml_user_id)
+               VALUES (?,?,?,?,?,?,NULL,NULL,?,?,?)""",
+            (state_hash, user_id, int(slot_number), return_to or "/online", ts + ttl_seconds, ts,
+             mode, expected_client_id, expected_ml_user_id),
         )
     finally:
         conn.close()
@@ -1474,6 +1928,54 @@ def get_ml_link_state(state: str):
             (state_hash,),
         )
         return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def attach_ml_link_from_state(state: str, *, client_id: str, ml_user_id: str, **profile):
+    """Vincula o slot e consome a autorizacao de ponte na mesma transacao."""
+    state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM ml_link_states WHERE state_hash=?", (state_hash,)
+        ).fetchone()
+        if not row or row["expires_at"] < now() or row["used_at"] or row["attached_at"]:
+            raise ValueError("bridge_state expirado ou inexistente")
+        existing = conn.execute(
+            "SELECT * FROM user_ml_accounts WHERE user_id=? AND slot_number=?",
+            (row["user_id"], row["slot_number"]),
+        ).fetchone()
+        mode = row["mode"] or "new"
+        if mode == "reconnect":
+            expected_client = row["expected_client_id"] or ""
+            expected_ml_user = row["expected_ml_user_id"] or ""
+            if (not existing or not expected_client or not expected_ml_user
+                    or existing["client_id"] != expected_client
+                    or existing["ml_user_id"] != expected_ml_user
+                    or client_id != expected_client or ml_user_id != expected_ml_user):
+                raise ValueError("identidade da conta reconectada nao confere")
+        elif mode == "new":
+            if existing:
+                raise ValueError("slot ja ocupado; use reconexao")
+        elif mode != "replace" or not existing:
+            raise ValueError("modo de vinculo invalido")
+        account_id = upsert_user_ml_link(
+            row["user_id"], client_id=client_id, ml_user_id=ml_user_id,
+            slot_number=row["slot_number"], _conn=conn, **profile,
+        )
+        updated = conn.execute(
+            "UPDATE ml_link_states SET attached_at=? WHERE state_hash=? AND attached_at IS NULL AND used_at IS NULL",
+            (now(), state_hash),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("bridge_state ja utilizado")
+        conn.execute("COMMIT")
+        return account_id, row
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 

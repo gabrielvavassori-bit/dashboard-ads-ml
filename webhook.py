@@ -20,6 +20,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 
 import db
 
@@ -106,6 +107,20 @@ def _extract_contract(payload: dict):
 
 def _normalize_status(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (value or "").lower())
+
+
+def _event_at(payload: dict):
+    """Webhook v3 envia sentDate; sem data nao inferimos ordem."""
+    raw = payload.get("sentDate")
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp() * 1000)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _event_metadata(payload: dict) -> str:
@@ -199,6 +214,7 @@ def process_event(raw_body: bytes, signature_header: str) -> dict:
         buyer = _extract_buyer(payload)
         contract = _extract_contract(payload)
         plan = _plan_name(payload)
+        event_at = _event_at(payload)
 
         if not buyer["email"]:
             db.webhook_event_finish(event_id, "ignored")
@@ -221,6 +237,7 @@ def process_event(raw_body: bytes, signature_header: str) -> dict:
             "free",
             "active",
         }
+        ineligible_contract_statuses = {"late", "canceled", "cancelled", "finished", "expired", "refunded", "suspended"}
 
         if event_name == "myeduzz.invoice_paid":
             expires_at = _next_due_or_default(payload)
@@ -232,6 +249,7 @@ def process_event(raw_body: bytes, signature_header: str) -> dict:
                 plan=plan,
                 status="active",
                 expires_at=expires_at,
+                event_at=event_at,
             )
             db.log_audit(user_id, "webhook.activate", f"{event_name} plan={plan}")
             db.webhook_event_finish(event_id, "processed")
@@ -252,16 +270,18 @@ def process_event(raw_body: bytes, signature_header: str) -> dict:
                     plan=plan,
                     status="active",
                     expires_at=expires_at,
+                    event_at=event_at,
                 )
                 db.log_audit(user_id, "webhook.contract_active", cstatus)
                 db.webhook_event_finish(event_id, "processed")
                 return {"ok": True, "status": 200, "message": "Contrato elegivel"}
 
-            if event_name == "myeduzz.contract_updated":
-                user = db.get_user_by_email(buyer["email"])
-                if user:
-                    db.set_user_status(user["id"], "suspended")
-                    db.log_audit(user["id"], "webhook.contract_suspended", cstatus)
+            if event_name == "myeduzz.contract_updated" and cstatus in ineligible_contract_statuses:
+                user_id = db.revoke_user_from_webhook(
+                    buyer["email"], buyer["id"], contract["id"], "suspended", event_at
+                )
+                if user_id:
+                    db.log_audit(user_id, "webhook.contract_suspended", cstatus)
             db.webhook_event_finish(event_id, "processed")
             return {
                 "ok": True,
@@ -270,16 +290,22 @@ def process_event(raw_body: bytes, signature_header: str) -> dict:
             }
 
         if event_name in revoke_events:
-            user = db.get_user_by_email(buyer["email"])
-            if user:
-                if "refund" in event_name:
-                    new_status = "refunded"
-                elif "expired" in event_name:
-                    new_status = "expired"
-                else:
-                    new_status = "suspended"
-                db.set_user_status(user["id"], new_status)
-                db.log_audit(user["id"], f"webhook.{event_name}", new_status)
+            if _normalize_status(contract["status"]) not in ineligible_contract_statuses:
+                # Uma fatura antiga pode expirar depois que outra ja foi paga.
+                # Sem estado contratual inelegivel, nao ha prova de perda do plano.
+                db.webhook_event_finish(event_id, "processed", "contract_status_unproven")
+                return {"ok": True, "status": 200, "message": "Fatura registrada sem revogar assinatura"}
+            if "refund" in event_name:
+                new_status = "refunded"
+            elif "expired" in event_name:
+                new_status = "expired"
+            else:
+                new_status = "suspended"
+            user_id = db.revoke_user_from_webhook(
+                buyer["email"], buyer["id"], contract["id"], new_status, event_at
+            )
+            if user_id:
+                db.log_audit(user_id, f"webhook.{event_name}", new_status)
             db.webhook_event_finish(event_id, "processed")
             return {
                 "ok": True,
@@ -293,6 +319,11 @@ def process_event(raw_body: bytes, signature_header: str) -> dict:
             "status": 200,
             "message": f"Evento {event_name} registrado sem acao",
         }
+    except (db.EduzzIdentityConflict, db.EduzzStaleEvent) as exc:
+        # Recibo permanente e sanitizado: retry do mesmo evento nao deve
+        # alterar uma conta diferente nem rebaixar um estado mais recente.
+        db.webhook_event_finish(event_id, "processed", str(exc))
+        return {"ok": True, "status": 200, "message": "Evento sem alteracao (identidade ou ordem)"}
     except Exception as exc:
         db.webhook_event_finish(event_id, "failed", str(exc))
         return {

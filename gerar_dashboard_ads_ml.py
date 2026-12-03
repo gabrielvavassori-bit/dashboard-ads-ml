@@ -4,7 +4,9 @@ import pathlib
 import re
 import zipfile
 import copy
+import math
 from datetime import datetime
+import unicodedata
 import xml.etree.ElementTree as ET
 
 
@@ -117,6 +119,18 @@ def number(value):
         return 0.0
 
 
+def reported_nonnegative(value):
+    """A blank or malformed report metric is unknown, never a measured zero."""
+    raw = text(value)
+    if not raw:
+        return None
+    try:
+        parsed = float(raw.replace(",", "."))
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+
+
 def text(value):
     return "" if value is None else str(value).strip()
 
@@ -195,6 +209,31 @@ def detect_ads_period(ads_rows):
         "dateFrom": date_from.strftime("%Y-%m-%d") if date_from else "",
         "dateTo": date_to.strftime("%Y-%m-%d") if date_to else "",
     }
+
+
+def validate_ads_period_rows(ads_rows, period):
+    """Do not sum overlapping or different Ads windows as one report."""
+    for row_number, row in ads_rows:
+        if row_number < 3 or not text(row.get(5)).upper().startswith("MLB"):
+            continue
+        row_period = detect_ads_period([(row_number, row)])
+        if row_period != period:
+            raise ValueError(f"Relatorio Ads contem periodos diferentes na linha {row_number}.")
+
+
+def validate_ads_columns(ads_rows):
+    header = next((row for row_number, row in ads_rows if row_number == 2), {})
+    expected = {
+        3: "campanha", 4: "titulo do anuncio patrocinado", 5: "codigo do anuncio",
+        6: "status", 7: "impressoes", 8: "cliques", 12: "receita",
+        13: "investimento", 18: "vendas por publicidade",
+        19: "receita por vendas diretas", 20: "receita por vendas indiretas",
+    }
+    for column, label in expected.items():
+        actual = unicodedata.normalize("NFKD", text(header.get(column))).encode("ascii", "ignore").decode().lower()
+        actual = " ".join(actual.split())
+        if not actual.startswith(label):
+            raise ValueError(f"Coluna {column} do relatorio Ads mudou: esperado {label}.")
 
 
 def parse_ml_date(value):
@@ -460,16 +499,19 @@ def apply_alerts(item):
     max_cpc = item.get("maxCpc", 0) or 0
     ads_dependency = item.get("adsDependencyRatio", 0) or 0
 
-    ctr_label = ctr_class(ctr * 100)
-    cvr_label = cvr_class(cvr * 100)
+    ctr_label = ctr_class(ctr * 100) if item.get("adsCtrAvailable") is not False else "N/D"
+    cvr_label = cvr_class(cvr * 100) if item.get("adsCvrAvailable") is not False else "N/D"
     item["ctrClass"] = ctr_label
     item["cvrClass"] = cvr_label
     item["adsDependencyState"] = ads_dependency_state(ads_dependency)
     item["adsDependencyLabel"] = ads_dependency_label(ads_dependency)
 
     if investment > 0 and total_revenue <= 0:
-        alerts.append("Investimento sem venda total")
-        recommendations.append("Investigar periodo, cruzamento MLB/SKU e campanha.")
+        if item.get("salesRevenueComplete") is False:
+            alerts.append("Receita da venda não atribuída ao MLB no XLSX")
+        else:
+            alerts.append("Sem linha de venda no XLSX" if item.get("salesCoverageComplete") is False else "Investimento sem venda total")
+        recommendations.append("Conferir a cobertura do relatório de vendas, período, MLB/SKU e campanha.")
     if investment > 0 and ads_revenue <= 0:
         alerts.append("Investimento sem venda ADS")
         recommendations.append("Revisar campanha/anuncio antes de manter verba.")
@@ -689,7 +731,7 @@ def read_treated_sales(sales_file):
     return sales
 
 
-def read_raw_sales(sales_file):
+def read_raw_sales(sales_file, *, date_from=None, date_to=None, audit=None):
     sales_rows = read_sheet(sales_file, "Vendas BR")
     header = {}
     for row_number, row in sales_rows:
@@ -700,13 +742,31 @@ def read_raw_sales(sales_file):
                     header[label] = col
             break
 
-    code_col = header.get("# de anúncio", 23)
-    sku_col = header.get("SKU", 22)
-    date_col = header.get("Data da venda", 2)
-    units_col = header.get("Unidades", 7)
-    revenue_col = header.get("Receita por produtos (BRL)", 8)
-    title_col = header.get("Título do anúncio", 26)
-    unit_price_col = header.get("Preço unitário de venda do anúncio (BRL)", 28)
+    date_header = "Data de venda" if "Data de venda" in header else "Data da venda"
+    required = (
+        "# de anúncio", "SKU", date_header, "Unidades",
+        "Receita por produtos (BRL)", "Título do anúncio",
+        "Preço unitário de venda do anúncio (BRL)",
+    )
+    for label in required:
+        if label not in header:
+            raise ValueError(f"Coluna obrigatoria ausente em Vendas BR: {label}.")
+    code_col = header["# de anúncio"]
+    sku_col = header["SKU"]
+    date_col = header[date_header]
+    units_col = header["Unidades"]
+    revenue_col = header["Receita por produtos (BRL)"]
+    title_col = header["Título do anúncio"]
+    unit_price_col = header["Preço unitário de venda do anúncio (BRL)"]
+    start = datetime.fromisoformat(date_from).date() if date_from else None
+    cutoff = datetime.fromisoformat(date_to).date() if date_to else None
+    excluded_before = 0
+    excluded_after = 0
+    unallocated_revenue = 0.0
+    unallocated_revenue_rows = 0
+    rows_without_revenue = 0
+    first_observed = None
+    last_observed = None
 
     sales = {}
     report_last_day = 0
@@ -715,22 +775,43 @@ def read_raw_sales(sales_file):
             continue
         code = text(row.get(code_col))
         if not code or not code.startswith("MLB"):
+            extra_revenue = reported_nonnegative(row.get(revenue_col))
+            if extra_revenue and (date_from or date_to):
+                extra_date = parse_ml_datetime(text(row.get(date_col)))
+                if extra_date is None:
+                    raise ValueError(f"Data da receita sem MLB nao reconhecida na linha {row_number} de Vendas BR.")
+                if (start is None or extra_date.date() >= start) and (cutoff is None or extra_date.date() <= cutoff):
+                    unallocated_revenue += extra_revenue
+                    unallocated_revenue_rows += 1
             continue
-        units = number(row.get(units_col))
+        units = reported_nonnegative(row.get(units_col))
         unit_price = number(row.get(unit_price_col))
-        product_revenue = number(row.get(revenue_col))
+        product_revenue = reported_nonnegative(row.get(revenue_col))
+        if units is None:
+            raise ValueError(f"Unidades ausentes/invalidas na linha {row_number} de Vendas BR.")
         sale_date = text(row.get(date_col))
         sale_sort = parse_ml_date(sale_date)
         sale_dt = parse_ml_datetime(sale_date)
+        if (start or cutoff) and sale_dt is None:
+            raise ValueError(f"Data da venda nao reconhecida na linha {row_number} de Vendas BR.")
+        if start and sale_dt.date() < start:
+            excluded_before += 1
+            continue
+        if cutoff and sale_dt.date() > cutoff:
+            excluded_after += 1
+            continue
+        if product_revenue is None:
+            rows_without_revenue += 1
+        if sale_dt:
+            observed = sale_dt.date()
+            first_observed = observed if first_observed is None else min(first_observed, observed)
+            last_observed = observed if last_observed is None else max(last_observed, observed)
         sale_day = sale_dt.toordinal() if sale_dt else 0
         if sale_day:
             report_last_day = max(report_last_day, sale_day)
-        if product_revenue == 0 and unit_price and units:
-            product_revenue = unit_price * units
-        if units == 0 and product_revenue:
-            units = 1
         item = sales.setdefault(code, {
             "sku": text(row.get(sku_col)),
+            "sourceSkus": set(),
             "code": code,
             "title": text(row.get(title_col)),
             "lastSaleDate": "",
@@ -744,6 +825,7 @@ def read_raw_sales(sales_file):
             "units": 0,
             "unitsShare": 0,
             "productRevenue": 0,
+            "salesRevenueComplete": True,
             "revenueShare": 0,
             "indirectRevenue": 0,
             "totalRevenue": 0,
@@ -756,6 +838,8 @@ def read_raw_sales(sales_file):
             item["title"] = text(row.get(title_col))
         if not item["sku"] and text(row.get(sku_col)):
             item["sku"] = text(row.get(sku_col))
+        if text(row.get(sku_col)):
+            item["sourceSkus"].add(text(row.get(sku_col)))
         if unit_price and sale_sort >= item.get("lastSaleSort", 0):
             item["lastSaleDate"] = sale_date
             item["lastSaleSort"] = sale_sort
@@ -767,14 +851,19 @@ def read_raw_sales(sales_file):
             item["priceTotal"] += unit_price
             item["priceCount"] += 1
         item["units"] += units
-        item["productRevenue"] += product_revenue
+        item["salesRevenueComplete"] &= product_revenue is not None
+        item["productRevenue"] += product_revenue or 0
 
     total_units = sum(item["units"] for item in sales.values())
     total_revenue = sum(item["productRevenue"] for item in sales.values())
     for item in sales.values():
+        item["sourceSkuCount"] = len(item["sourceSkus"])
+        item["skuIsReference"] = item["sourceSkuCount"] > 1
+        item["sourceSkus"] = sorted(item["sourceSkus"])
         item["unitsShare"] = item["units"] / total_units if total_units else 0
         item["revenueShare"] = item["productRevenue"] / total_revenue if total_revenue else 0
         item["totalRevenue"] = item["productRevenue"]
+        item["salesCoverageComplete"] = item["salesRevenueComplete"]
         item["avgSalePrice"] = item["priceTotal"] / item["priceCount"] if item["priceCount"] else 0
         item["priceAboveAverage"] = bool(item["lastPrice"] and item["avgSalePrice"] and item["lastPrice"] > item["avgSalePrice"] * 1.05)
         active_days = (report_last_day - item["firstSaleDay"] + 1) if report_last_day and item.get("firstSaleDay") else 0
@@ -785,6 +874,17 @@ def read_raw_sales(sales_file):
         item["daysSinceLastSale"] = days_since_sale
         item["avgGapDays"] = avg_gap_days
         item["salesPaceAlert"] = bool(avg_gap_days and days_since_sale >= 2 and days_since_sale > avg_gap_days * 1.5)
+    if audit is not None:
+        audit.update({
+            "excludedBeforeAdsPeriod": excluded_before,
+            "excludedAfterAdsPeriod": excluded_after,
+            "unallocatedRevenue": unallocated_revenue,
+            "unallocatedRevenueRows": unallocated_revenue_rows,
+            "salesRowsWithoutRevenue": rows_without_revenue,
+            "firstObservedSale": first_observed.isoformat() if first_observed else "",
+            "lastObservedSale": last_observed.isoformat() if last_observed else "",
+            "multiSkuMlbCount": sum(item["skuIsReference"] for item in sales.values()),
+        })
     return sales
 
 
@@ -872,6 +972,8 @@ def aggregate_by_sku(items):
             "avgAdsOrder": 0,
             "maxCpc": 0,
             "cvrClass": "Sem conversao",
+            "adsCtrSourceComplete": True,
+            "adsCvrSourceComplete": True,
             "action": "",
             "reason": "",
             "salesCoverageComplete": True,
@@ -928,6 +1030,8 @@ def aggregate_by_sku(items):
         target["impressions"] += item.get("impressions", 0) or 0
         target["clicks"] += item.get("clicks", 0) or 0
         target["adsSales"] += item.get("adsSales", 0) or 0
+        target["adsCtrSourceComplete"] &= item.get("adsCtrSourceComplete", True)
+        target["adsCvrSourceComplete"] &= item.get("adsCvrSourceComplete", True)
         target["salesCoverageComplete"] = target["salesCoverageComplete"] and item.get("salesCoverageComplete") is not False
 
     result = []
@@ -953,6 +1057,8 @@ def aggregate_by_sku(items):
         item["outsideAdsRatio"] = item["organicRevenue"] / item["totalRevenue"] if item["totalRevenue"] else 0
         item["ctr"] = item["clicks"] / item["impressions"] if item["impressions"] else 0
         item["cvr"] = item["adsSales"] / item["clicks"] if item["clicks"] else 0
+        item["adsCtrAvailable"] = bool(item["adsCtrSourceComplete"] and item["impressions"] > 0)
+        item["adsCvrAvailable"] = bool(item["adsCvrSourceComplete"] and item["clicks"] > 0)
         item["cpc"] = item["investment"] / item["clicks"] if item["clicks"] else 0
         item["avgAdsOrder"] = item["adsRevenue"] / item["adsSales"] if item["adsSales"] else (item["totalRevenue"] / item["units"] if item["units"] else 0)
         item["maxCpc"] = item["avgAdsOrder"] * 0.03 * item["cvr"] if item["avgAdsOrder"] and item["cvr"] else 0
@@ -1004,6 +1110,8 @@ def aggregate_by_campaign(items):
             "impressions": 0,
             "clicks": 0,
             "adsSales": 0,
+            "adsCtrSourceComplete": True,
+            "adsCvrSourceComplete": True,
             "possibleCatalog": False,
             "salesCoverageComplete": True,
             "campaignRevenueAmbiguous": False,
@@ -1027,6 +1135,8 @@ def aggregate_by_campaign(items):
             target["campaignStatus"] = "Ativa"
         target["possibleCatalog"] = target["possibleCatalog"] or bool(item.get("possibleCatalog"))
         target["salesCoverageComplete"] = target["salesCoverageComplete"] and item.get("salesCoverageComplete") is not False
+        target["adsCtrSourceComplete"] &= item.get("adsCtrSourceComplete", True)
+        target["adsCvrSourceComplete"] &= item.get("adsCvrSourceComplete", True)
         for field in (
             "orders", "units", "productRevenue", "totalRevenue", "adsRevenue", "adsDirectRevenue",
             "adsIndirectRevenue", "organicRevenue", "tacosBaseRevenue", "investment",
@@ -1058,6 +1168,8 @@ def aggregate_by_campaign(items):
         item["outsideAdsRatio"] = item["organicRevenue"] / item["totalRevenue"] if item["totalRevenue"] else 0
         item["ctr"] = item["clicks"] / item["impressions"] if item["impressions"] else 0
         item["cvr"] = item["adsSales"] / item["clicks"] if item["clicks"] else 0
+        item["adsCtrAvailable"] = bool(item["adsCtrSourceComplete"] and item["impressions"] > 0)
+        item["adsCvrAvailable"] = bool(item["adsCvrSourceComplete"] and item["clicks"] > 0)
         item["cpc"] = item["investment"] / item["clicks"] if item["clicks"] else 0
         item["avgAdsOrder"] = item["adsRevenue"] / item["adsSales"] if item["adsSales"] else 0
         item["maxCpc"] = item["avgAdsOrder"] * TACOS_TARGET * item["cvr"] if item["avgAdsOrder"] and item["cvr"] else 0
@@ -1085,16 +1197,21 @@ def aggregate_by_campaign(items):
 def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
     ads_sheet = find_sheet_name(ads_file, "Relatório Anúncios patrocinados", contains=("relat", "patrocin"))
     client_name = detect_client_name(sales_file)
+    ads_rows = read_sheet(ads_file, ads_sheet)
+    validate_ads_columns(ads_rows)
+    ads_period = detect_ads_period(ads_rows)
+    if not ads_period["dateFrom"] or not ads_period["dateTo"]:
+        raise ValueError("Periodo do relatorio Ads nao reconhecido; nao e seguro comparar os arquivos.")
+    validate_ads_period_rows(ads_rows, ads_period)
+    offline_import = {}
     if has_sheet(sales_file, "Planilha2"):
         sales = read_treated_sales(sales_file)
         sales_source = "tratada"
     else:
         find_sheet_name(sales_file, "Vendas BR")
-        sales = read_raw_sales(sales_file)
+        sales = read_raw_sales(sales_file, date_from=ads_period["dateFrom"], date_to=ads_period["dateTo"], audit=offline_import)
         sales_source = "virgem"
 
-    ads_rows = read_sheet(ads_file, ads_sheet)
-    ads_period = detect_ads_period(ads_rows)
     ads_rows, ads_deduplication = deduplicate_ads_rows(ads_rows)
     ads = {}
     for row_number, row in ads_rows:
@@ -1116,6 +1233,8 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
             "adsIndirectRevenue": 0,
             "investment": 0,
             "adsSales": 0,
+            "adsCtrSourceComplete": True,
+            "adsCvrSourceComplete": True,
         })
         campaign_name = text(row.get(3))
         status_name = text(row.get(6))
@@ -1125,13 +1244,19 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
                 target["activeCampaigns"].add(campaign_name)
         if status_name:
             target["status"].add(status_name)
-        target["impressions"] += number(row.get(7))
-        target["clicks"] += number(row.get(8))
-        target["adsRevenue"] += number(row.get(12))
-        target["adsDirectRevenue"] += number(row.get(19))
-        target["adsIndirectRevenue"] += number(row.get(20))
-        target["investment"] += number(row.get(13))
-        target["adsSales"] += number(row.get(18))
+        impressions = reported_nonnegative(row.get(7))
+        clicks = reported_nonnegative(row.get(8))
+        ads_sales = reported_nonnegative(row.get(18))
+        target["adsCtrSourceComplete"] &= impressions is not None and clicks is not None
+        target["adsCvrSourceComplete"] &= clicks is not None and ads_sales is not None
+        target["impressions"] += impressions or 0
+        target["clicks"] += clicks or 0
+        target["adsSales"] += ads_sales or 0
+        for column, field in ((12, "adsRevenue"), (19, "adsDirectRevenue"), (20, "adsIndirectRevenue"), (13, "investment")):
+            value = reported_nonnegative(row.get(column))
+            if value is None:
+                raise ValueError(f"Coluna {column} ausente/invalida na linha {row_number} do relatorio Ads; valores financeiros indisponiveis.")
+            target[field] += value
 
     items = []
     for code, item in sales.items():
@@ -1160,6 +1285,10 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
         item["impressions"] = ad.get("impressions", 0)
         item["clicks"] = ad.get("clicks", 0)
         item["adsSales"] = ad.get("adsSales", 0)
+        item["adsCtrSourceComplete"] = ad.get("adsCtrSourceComplete", True)
+        item["adsCvrSourceComplete"] = ad.get("adsCvrSourceComplete", True)
+        item["adsCtrAvailable"] = bool(ad and item["adsCtrSourceComplete"] and item["impressions"] > 0)
+        item["adsCvrAvailable"] = bool(ad and item["adsCvrSourceComplete"] and item["clicks"] > 0)
         item["ctr"] = item["clicks"] / item["impressions"] if item["impressions"] else 0
         item["cvr"] = item["adsSales"] / item["clicks"] if item["clicks"] else 0
         item["cpc"] = item["investment"] / item["clicks"] if item["clicks"] else 0
@@ -1216,6 +1345,11 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
                 "impressions": ad["impressions"],
                 "clicks": ad["clicks"],
                 "adsSales": ad["adsSales"],
+                "adsCtrSourceComplete": ad["adsCtrSourceComplete"],
+                "adsCvrSourceComplete": ad["adsCvrSourceComplete"],
+                "adsCtrAvailable": bool(ad["adsCtrSourceComplete"] and ad["impressions"] > 0),
+                "adsCvrAvailable": bool(ad["adsCvrSourceComplete"] and ad["clicks"] > 0),
+                "salesCoverageComplete": False,
                 "ctr": ad["clicks"] / ad["impressions"] if ad["impressions"] else 0,
                 "cvr": ad["adsSales"] / ad["clicks"] if ad["clicks"] else 0,
                 "cpc": ad["investment"] / ad["clicks"] if ad["clicks"] else 0,
@@ -1229,6 +1363,17 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
             apply_alerts(ads_only[-1])
 
     all_decision_items = items + ads_only
+    low_ctr_ads = sorted(
+        (item for item in all_decision_items
+         if item.get("adsCtrAvailable") and item["impressions"] >= 1000 and item["ctr"] < 0.03),
+        key=lambda item: (item["ctr"], -item["impressions"]),
+    )
+    offline_diagnostics = {
+        "lowCtrAds": low_ctr_ads,
+        "unavailableCtrAds": sum(1 for item in all_decision_items if item.get("investment", 0) > 0 and not item.get("adsCtrAvailable")),
+        "source": "Impressões e cliques patrocinados do XLSX Ads; vendas importadas do XLSX Vendas BR na mesma janela.",
+        "salesCoverageProven": False,
+    }
     mark_possible_catalog(all_decision_items)
     mark_condition_context(all_decision_items)
     apply_sku_campaign_context(all_decision_items)
@@ -1252,8 +1397,8 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
     finalizados_sem_sku = [item for item in all_decision_items if not item.get("sku")]
     decision_items = [item for item in all_decision_items if item.get("sku")]
     total_revenue = sum(item["totalRevenue"] for item in items)
-    total_investment = sum(item["investment"] for item in items)
-    total_ads_revenue = sum(item.get("adsRevenue", 0) for item in items)
+    total_investment = sum(item["investment"] for item in all_decision_items)
+    total_ads_revenue = sum(item.get("adsRevenue", 0) for item in all_decision_items)
     total_ads_direct_revenue = sum(item.get("adsDirectRevenue", 0) for item in items)
     total_organic_revenue = max(0, total_revenue - total_ads_direct_revenue)
     total_tacos_base_revenue = total_revenue
@@ -1281,9 +1426,11 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
     }
     return {
         "kpis": kpis,
+        "offlineDiagnostics": offline_diagnostics,
         "meta": {
             "period": ads_period,
             "adsDeduplication": ads_deduplication,
+            "offlineImport": offline_import,
         },
         "items": sorted(all_decision_items, key=lambda item: (
             0 if not item.get("sku") else
@@ -1548,6 +1695,27 @@ def render_dashboard(data):
     <section class="demo-mode-notice" role="status"><strong>MODO DEMO ATIVO</strong><span>Dados comerciais anonimizados somente nesta visualização.</span><a href="/admin">Voltar ao Admin para desativar</a></section>
     """ if demo_mode.get("enabled") else ""
     online_notice = html.escape(str(online_mode.get("notice") or ""))
+    offline_import = ((data.get("meta") or {}).get("offlineImport") or {})
+    offline_period = ((data.get("meta") or {}).get("period") or {})
+    offline_notice = ""
+    offline_context_option = "" if online_mode else '<option value="lowCtrAds">CTR Ads abaixo de 3% (1.000+ impressões)</option>'
+    if not online_mode and offline_period.get("dateFrom") and offline_period.get("dateTo"):
+        date_range = f"{offline_period['dateFrom']} a {offline_period['dateTo']}"
+        ignored_before = int(offline_import.get("excludedBeforeAdsPeriod") or 0)
+        ignored = int(offline_import.get("excludedAfterAdsPeriod") or 0)
+        unavailable_ctr = int((data.get("offlineDiagnostics") or {}).get("unavailableCtrAds") or 0)
+        unattributed_rows = int(offline_import.get("unallocatedRevenueRows") or 0)
+        missing_revenue_rows = int(offline_import.get("salesRowsWithoutRevenue") or 0)
+        offline_notice = (
+            f"Modo offline · janela aplicada aos dois arquivos: {date_range}. "
+            f"Vendas anteriores a essa janela ignoradas: {ignored_before}. "
+            f"Vendas após o fim dessa janela ignoradas: {ignored}. "
+            f"CTR Ads indisponível em {unavailable_ctr} anúncio(s) com gasto quando impressões/cliques não estão comprovados. "
+            f"Receita em {unattributed_rows} linha(s) sem MLB e {missing_revenue_rows} linha(s) de anúncio sem receita informada são mostradas como lacuna, não distribuídas por estimativa. "
+            "Os XLSX não comprovam cobertura diária de vendas; ausência de linha não é venda zero certificada. "
+            "Visitas orgânicas, fotos e famílias não são inferidas; não há atualização ao vivo."
+        )
+        offline_notice = html.escape(offline_notice)
     online_period = online_mode.get("onlinePeriod") or {}
     period_mode = str(online_period.get("mode") or "30d")
     period_month = html.escape(str(online_period.get("month") or ""))
@@ -2151,6 +2319,7 @@ def render_dashboard(data):
       <button class="page-tab" data-view="finance" type="button">Custos e impostos</button>
     </nav>
     {f'<section class="online-notice">{online_notice}</section>' if online_notice else ''}
+    {f'<section class="online-notice" role="status">{offline_notice}</section>' if offline_notice else ''}
     {online_period_filter}
     <section class="kpis" id="kpis"></section>
     {account_daily_chart}
@@ -2187,6 +2356,7 @@ def render_dashboard(data):
               <option value="ended">Publicidade encerrada (confirmada)</option>
               <option value="unknownAds">Publicidade sem status confirmado</option>
               <option value="noReturn">Gasto sem retorno ADS</option>
+              {offline_context_option}
               <option value="highTacos">TACOS fora da meta</option>
               <option value="adsDependency">Dependencia de Ads &gt; 50%</option>
               <option value="priceAboveAvg">Preco acima da media &gt; 5%</option>
@@ -2368,6 +2538,7 @@ def render_dashboard(data):
   </a>
   <script>
     const DATA = {payload};
+    const IS_OFFLINE = {"true" if not online_mode else "false"};
     {GROUP_CHILDREN_EXPAND_JS}
     expandGroupChildren(DATA);
     const PROMOTION_BULK_ENABLED = DATA.promotionApi?.bulkEnabled === true;
@@ -2388,6 +2559,9 @@ def render_dashboard(data):
     DATA.finishedNoSku ??= allItems.filter(item => !item?.sku);
     const brl = value => value.toLocaleString('pt-BR', {{ style:'currency', currency:'BRL' }});
     const pct = value => (value * 100).toLocaleString('pt-BR', {{ minimumFractionDigits:2, maximumFractionDigits:2 }}) + '%';
+    const ctrText = item => item?.adsCtrAvailable === false ? 'N/D' : pct(item?.ctr || 0);
+    const cvrText = item => item?.adsCvrAvailable === false ? 'N/D' : pct(item?.cvr || 0);
+    const revenueText = item => IS_OFFLINE && item?.salesCoverageComplete === false ? 'N/D' : brl(item?.totalRevenue || 0);
     const tacosText = item => Number(item?.tacosBaseRevenue || 0) > 0 ? pct(Number(item?.tacos || 0)) : 'N/D';
     const skuScopeNote = item => item?.skuIsReference ? 'SKU de referência; vendas e unidades do MLB inteiro' : '';
     const num = value => value.toLocaleString('pt-BR', {{ maximumFractionDigits:0 }});
@@ -2466,6 +2640,7 @@ def render_dashboard(data):
     const contextLabels = {{
       all:'Todos os itens', active:'Publicidade ativa', ended:'Publicidade encerrada (confirmada)', unknownAds:'Publicidade sem status confirmado',
       noReturn:'Gasto sem retorno ADS', highTacos:'TACOS fora da meta',
+      lowCtrAds:'CTR Ads abaixo de 3% (1.000+ impressões)',
       adsDependency:'Dependencia de Ads > 50%', priceAboveAvg:'Preco acima da media > 5%', attention:'Requer atencao',
       opportunity:'Oportunidade para anunciar'
     }};
@@ -3112,7 +3287,7 @@ def render_dashboard(data):
           <td class="num">${{pct(item.abcShare)}}</td>
           <td class="num">${{pct(item.abcCumulativeShare)}}</td>
           <td class="num">${{num(item.units || 0)}}</td>
-          <td class="num">${{brl(item.totalRevenue || 0)}}</td>
+          <td class="num">${{revenueText(item)}}</td>
           <td class="num">${{brl(item.investment || 0)}}</td>
         </tr>`).join('')}}</tbody>
       </table>`;
@@ -3241,10 +3416,15 @@ def render_dashboard(data):
     function renderKpis() {{
       const k = DATA.kpis;
       const summary = DATA.periodSummary || {{}};
+      const offline = Boolean(DATA.meta?.offlineImport);
+      const hasUnallocatedRevenue = offline && Number(DATA.meta.offlineImport.unallocatedRevenue || 0) > 0;
       const metricKeys = {{'Receita total':'revenue','Unidades vendidas':'units','Pedidos por item':'orders','Preço médio por unidade':'price','Visitas dos produtos':'visits','Vendas canceladas':'cancelledOrders','Devolucoes confirmadas':'returnsAmount','Pedidos devolvidos':'returnsOrdersCount','Receita atribuida ADS':'adsRevenue','Receita organica estimada':'organicRevenue','Investimento ADS':'investment','Base TACOS comercial':'tacosBaseRevenue','TACOS geral':'tacos','ROAS Ads':'roas','Investiu sem venda ADS':'adsNoSales','Valor sem venda ADS':'investmentNoAdsSales'}};
       document.getElementById('kpis').innerHTML = [
         ['Produtos analisados', num(k.products), ''],
-        ['Receita total', brl(k.revenue), 'good'],
+        [hasUnallocatedRevenue ? 'Receita por MLB no XLSX' : 'Receita total', brl(k.revenue), 'good', offline ? 'Soma das receitas explicitamente vinculadas a anúncios no arquivo de vendas.' : ''],
+        ...(hasUnallocatedRevenue ? [
+          ['Receita sem MLB no XLSX', brl(Number(DATA.meta.offlineImport.unallocatedRevenue)), 'danger', 'Não atribuída a anúncio nem incluída nas taxas por MLB; confira pacotes e linhas sem identificação.']
+        ] : []),
         ...(DATA.periodSummary ? [
           ['Unidades vendidas', periodMetricFormat('units', summary.units), ''],
           ['Pedidos por item', periodMetricFormat('orders', summary.orders), '', 'Soma por anúncio; não equivale a pedidos únicos da conta.'],
@@ -3258,11 +3438,15 @@ def render_dashboard(data):
             ? `${{num(k.returnsOrdersCount || 0)}} de ${{num(k.returnsOrdersTotal || 0)}} · ${{pct(k.returnsOrdersRate || 0)}}`
             : `${{num(k.returnsOrdersCount || 0)}} pedidos confirmados`, k.returnsOrdersCount > 0 ? 'danger' : '']
         ] : []),
+        ...(k.returnsObservedPartial && !k.returnsAvailable ? [
+          ['Devolucoes observadas (parcial)', brl(k.returnsObservedAmount), 'danger', 'Valor observado nesta coleta; ha detalhe pendente. Nao e o total certificado.'],
+          ['Pedidos devolvidos observados (parcial)', `${{num(k.returnsObservedOrdersCount)}} pedidos`, 'danger', 'Contagem observada nesta coleta; nao representa o total certificado.']
+        ] : []),
         ['Receita atribuida ADS', brl(k.adsRevenue), ''],
         ['Receita organica estimada', brl(k.organicRevenue || 0), ''],
         ['Investimento ADS', brl(k.investment), ''],
         ['Base TACOS comercial', brl(k.tacosBaseRevenue || 0), ''],
-        ['TACOS geral', pct(k.tacos), k.tacos > .03 ? 'danger' : 'good'],
+        [hasUnallocatedRevenue ? 'TACOS sobre MLB identificado' : 'TACOS geral', pct(k.tacos), k.tacos > .03 ? 'danger' : 'good', hasUnallocatedRevenue ? 'Receita sem MLB não está no denominador; não é TACOS total da conta.' : ''],
         ['ROAS Ads', k.roas.toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}}) + 'x', '', k.investment > 0 ? `Faturamento total / investimento Ads: ${{(k.revenue / k.investment).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}x` : 'Faturamento total / investimento Ads: N/D'],
         ['Investiu sem venda ADS', num(k.adsNoSales), k.adsNoSales ? 'danger' : 'good'],
         ['Valor sem venda ADS', brl(k.investmentNoAdsSales), k.investmentNoAdsSales ? 'danger' : 'good']
@@ -3273,7 +3457,7 @@ def render_dashboard(data):
       document.getElementById('alerts').innerHTML = `<table>
         <tr><th>Alerta</th><th class="num">Qtd.</th><th>Leitura</th></tr>
         <tr><td>Investimento sem venda atribuida no ADS</td><td class="num">${{k.adsNoSales}}</td><td>${{brl(k.investmentNoAdsSales)}} gastos sem venda atribuida.</td></tr>
-        <tr><td>Investimento em item sem venda total</td><td class="num">${{k.adsOnlyNoTotalSales}}</td><td>Pode nao aparecer na planilha final atual.</td></tr>
+        <tr><td>${{IS_OFFLINE ? 'Investimento sem linha de venda no XLSX' : 'Investimento em item sem venda total'}}</td><td class="num">${{k.adsOnlyNoTotalSales}}</td><td>${{IS_OFFLINE ? 'Ausência no arquivo não comprova venda zero na conta.' : 'Pode nao aparecer na planilha final atual.'}}</td></tr>
         <tr><td>TACOS acima de 3%</td><td class="num">${{k.tacosHigh}}</td><td>Acima da meta definida.</td></tr>
         <tr><td>Venda sem investimento</td><td class="num">${{k.salesNoAds}}</td><td>Possivel oportunidade, se margem permitir.</td></tr>
       </table>`;
@@ -3286,12 +3470,12 @@ def render_dashboard(data):
         <td class="text-cell">${{item.campaign || item.adsCampaigns || ''}}<div class="muted">${{item.campaignStatus || ''}}</div>${{campaignConfigInline(item)}}</td>
         <td class="num">${{item.lastPrice ? brl(item.lastPrice) : '-'}}${{priceMetaLine(item, 'media')}}<div class="muted">${{item.priceMin && item.priceMax && item.priceMin !== item.priceMax ? 'menor/maior SKU: ' + brl(item.priceMin) + ' a ' + brl(item.priceMax) : (item.lastSaleDate ? 'ultima venda: ' + item.lastSaleDate : '')}}</div></td>
         <td class="num">${{num(item.units || 0)}}</td>
-        <td class="num">${{brl(item.totalRevenue || 0)}}</td>
+        <td class="num">${{revenueText(item)}}</td>
         <td class="num">${{brl(item.adsRevenue || 0)}}</td>
         <td class="num">${{brl(item.investment || 0)}}</td>
         <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td>
-        <td class="num">${{pct(item.ctr || 0)}}<div class="muted">${{item.ctrClass || ''}}</div></td>
-        <td class="num">${{pct(item.cvr || 0)}}<div class="muted">${{item.cvrClass || ''}}</div></td>
+        <td class="num">${{ctrText(item)}}<div class="muted">${{item.ctrClass || ''}}</div></td>
+        <td class="num">${{cvrText(item)}}<div class="muted">${{item.cvrClass || ''}}</div></td>
         <td class="num">${{tacosText(item)}}</td>
         <td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
       </tr>
@@ -3387,6 +3571,10 @@ def render_dashboard(data):
       return 'unknown';
     }}
     function matchesContext(item, context = currentContext) {{
+      if (context === 'lowCtrAds') {{
+        const children = Array.isArray(item.children) && item.children.length ? item.children : [item];
+        return children.some(child => child.adsCtrAvailable === true && Number(child.impressions) >= 1000 && Number(child.ctr) < .03);
+      }}
       if (context === 'active') return advertisingState(item) === 'active';
       if (context === 'ended') return advertisingState(item) === 'ended';
       if (context === 'unknownAds') return advertisingState(item) === 'unknown';
@@ -3406,6 +3594,7 @@ def render_dashboard(data):
         ['Publicidade encerrada confirmada', rows.filter(item => matchesContext(item, 'ended')).length, 'Somente encerramento explicito; ausencia, pausa e falta de campanha nao significam encerramento.'],
         ['Publicidade sem status confirmado', rows.filter(item => matchesContext(item, 'unknownAds')).length, 'Status indisponivel ou insuficiente. Nao implica anuncio encerrado.'],
         ['Gasto sem retorno ADS', rows.filter(item => matchesContext(item, 'noReturn')).length, 'Houve gasto, mas nao houve receita ADS atribuida.'],
+        ...(IS_OFFLINE ? [['CTR Ads abaixo de 3% (1.000+ impressões)', rows.filter(item => matchesContext(item, 'lowCtrAds')).length, 'Somente impressões e cliques patrocinados completos no XLSX; não mede visitas orgânicas.']] : []),
         ['TACOS fora da meta', rows.filter(item => matchesContext(item, 'highTacos')).length, 'Itens com TACOS acima da meta de 3%.'],
         ['Dependencia de Ads > 50%', rows.filter(item => matchesContext(item, 'adsDependency')).length, 'Mais de 50% da receita direta veio de ADS.'],
         ['Preco acima da media > 5%', rows.filter(item => matchesContext(item, 'priceAboveAvg')).length, 'Preco atual acima da media vendida em mais de 5%; revisar elasticidade e impacto em conversao.'],
@@ -3432,7 +3621,7 @@ def render_dashboard(data):
       const countText = children.length === sourceChildren.length ? `${{num(children.length)}} item(ns)` : `${{num(children.length)}} de ${{num(sourceChildren.length)}} item(ns)`;
       return `<div class="detail-block campaign-child-block" style="grid-column:1/-1"><h3>${{safe(title)}}</h3><div class="campaign-child-tools"><input type="search" data-campaign-child-search value="${{safe(campaignChildQuery)}}" placeholder="Pesquisar SKU, anúncio, título, condição ou alerta"><span class="campaign-child-count">${{countText}}</span></div><div class="campaign-child-scroll" tabindex="0" aria-label="Tabela de itens da campanha; role horizontal e verticalmente"><table class="child-table">
         <thead><tr><th>${{campaignChildSortable('SKU', 'sku')}}</th><th>${{campaignChildSortable('Anúncio', 'code')}}</th><th>${{campaignChildSortable('Condição/opção', 'condition')}}</th><th>${{campaignChildSortable('Título', 'title')}}</th><th class="num">${{campaignChildSortable('Pedidos', 'orders')}}</th><th class="num">${{campaignChildSortable('Unidades', 'units')}}</th><th class="num">${{campaignChildSortable('Receita', 'revenue')}}</th><th class="num">${{campaignChildSortable('Receita ADS', 'adsRevenue')}}</th><th class="num">${{campaignChildSortable('Invest.', 'investment')}}</th><th class="num">${{campaignChildSortable('CTR', 'ctr')}}</th><th class="num">${{campaignChildSortable('CVR', 'cvr')}}</th><th class="num">${{campaignChildSortable('TACOS', 'tacos')}}</th><th>${{campaignChildSortable('Alerta', 'alert')}}</th></tr></thead>
-        <tbody>${{children.map(child => `<tr><td data-label="SKU">${{safe(child.sku || '(sem SKU)')}}<div class="muted">${{safe(skuScopeNote(child))}}</div></td><td data-label="Anúncio">${{safe(child.code || '')}}</td><td data-label="Condição/opção">${{safe(child.conditionLabel || 'Sem vinculo MLBU')}}<div class="muted">${{safe(child.catalogLabel || '')}}</div></td><td data-label="Título">${{safe(child.title || '')}}</td><td class="num" data-label="Pedidos">${{num(child.orders || 0)}}</td><td class="num" data-label="Unidades">${{num(child.units || 0)}}</td><td class="num" data-label="Receita">${{brl(child.totalRevenue || 0)}}</td><td class="num" data-label="Receita ADS">${{brl(child.adsRevenue || 0)}}</td><td class="num" data-label="Invest.">${{brl(child.investment || 0)}}</td><td class="num" data-label="CTR">${{pct(child.ctr || 0)}}</td><td class="num" data-label="CVR">${{pct(child.cvr || 0)}}</td><td class="num" data-label="TACOS">${{tacosText(child)}}</td><td data-label="Alerta">${{safe(child.alertText || 'Sem alerta')}}</td></tr>`).join('')}}</tbody>
+        <tbody>${{children.map(child => `<tr><td data-label="SKU">${{safe(child.sku || '(sem SKU)')}}<div class="muted">${{safe(skuScopeNote(child))}}</div></td><td data-label="Anúncio">${{safe(child.code || '')}}</td><td data-label="Condição/opção">${{safe(child.conditionLabel || 'Sem vinculo MLBU')}}<div class="muted">${{safe(child.catalogLabel || '')}}</div></td><td data-label="Título">${{safe(child.title || '')}}</td><td class="num" data-label="Pedidos">${{num(child.orders || 0)}}</td><td class="num" data-label="Unidades">${{num(child.units || 0)}}</td><td class="num" data-label="Receita">${{revenueText(child)}}</td><td class="num" data-label="Receita ADS">${{brl(child.adsRevenue || 0)}}</td><td class="num" data-label="Invest.">${{brl(child.investment || 0)}}</td><td class="num" data-label="CTR">${{ctrText(child)}}</td><td class="num" data-label="CVR">${{cvrText(child)}}</td><td class="num" data-label="TACOS">${{tacosText(child)}}</td><td data-label="Alerta">${{safe(child.alertText || 'Sem alerta')}}</td></tr>`).join('')}}</tbody>
       </table></div></div>`;
     }}
     const campaignChildSortKeys = {{
@@ -3933,7 +4122,7 @@ def render_dashboard(data):
       return `<div class="detail-block detail-block-wide"><h3>Resumo consolidado da ${{safe(scope)}}</h3><div class="listing-facts">
         <div class="listing-fact"><span class="muted">Pedidos</span><b>${{num(item.orders || 0)}}</b></div>
         <div class="listing-fact"><span class="muted">Unidades</span><b>${{num(item.units || 0)}}</b></div>
-        <div class="listing-fact"><span class="muted">Receita total</span><b>${{brl(item.totalRevenue || 0)}}</b></div>
+        <div class="listing-fact"><span class="muted">Receita total</span><b>${{revenueText(item)}}</b></div>
         <div class="listing-fact"><span class="muted">Receita atribuída Ads</span><b>${{brl(item.adsRevenue || 0)}}</b></div>
         <div class="listing-fact"><span class="muted">Investimento Ads</span><b>${{brl(item.investment || 0)}}</b></div>
         <div class="listing-fact"><span class="muted">TACOS consolidado</span><b>${{tacosText(item)}}</b></div>
@@ -5784,6 +5973,9 @@ def render_dashboard(data):
         avgSalePrice: units ? totalRevenue / units : 0,
         cpc: clicks ? investment / clicks : 0,
         ctr: impressions ? clicks / impressions : 0,
+        adsCtrAvailable: impressions > 0 && children.every(item => item.adsCtrSourceComplete !== false),
+        adsCvrAvailable: clicks > 0 && children.every(item => item.adsCvrSourceComplete !== false),
+        salesCoverageComplete: children.every(item => item.salesCoverageComplete !== false),
         cvr,
         tacos: tacosBaseRevenue ? investment / tacosBaseRevenue : 0,
         roas: investment ? adsRevenue / investment : 0,
@@ -5824,12 +6016,12 @@ def render_dashboard(data):
         <td>${{productImageWithToggle(item, key, expanded, 'MLBU', 'mlbu')}}</td>
         <td><span class="code">${{safe(item.sku || '(sem SKU)')}}</span><div class="muted">Variação / produto</div></td>
         <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.parentId)}}</span>${{copyButton(item.parentId, 'MLBU')}}</div><div class="title">Resumo consolidado de ${{num(item.optionCount)}} condições</div></td>
-        <td><span class="summary-chip">MLBU</span></td>
+        <td>${{groupedAbcBadge('MLBU', accountGroupAbc.mlbu.get(String(item.detailId || '')))}}</td>
         <td class="text-cell">${{num(item.campaignCount)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div>${{campaignConfigInline(item)}}</td>
         <td class="text-cell">${{safe(item.parentId)}} · ${{num(item.optionCount)}} opcao(oes)<div class="muted">${{safe(item.catalogLabel)}}</div></td>
         <td class="num">${{currentOfferPrice(item) ? brl(currentOfferPrice(item)) : '-'}}<div class="muted">preço no snapshot Ads; não é consulta da promoção ativa</div><div class="muted">${{item.lastSalePrice ? 'ultima venda: ' + brl(item.lastSalePrice) : ''}}</div>${{priceMetaLine(item, 'media vendida')}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
-        <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{brl(item.totalRevenue || 0)}}</td><td class="metrics-7d-cell">${{performance7dInline(item.children || [item])}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
-        <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td><td class="num">${{pct(item.ctr || 0)}}</td><td class="num">${{pct(item.cvr || 0)}}</td><td class="num">${{tacosText(item)}}</td><td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
+        <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{revenueText(item)}}</td><td class="metrics-7d-cell">${{performance7dInline(item.children || [item])}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
+        <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td><td class="num">${{ctrText(item)}}</td><td class="num">${{cvrText(item)}}</td><td class="num">${{tacosText(item)}}</td><td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
       </tr>`;
     }}
     function familyParentRow(group, item, key, expanded) {{
@@ -5839,12 +6031,12 @@ def render_dashboard(data):
         <td>${{productImageWithToggle(item, key, expanded, 'família', 'family')}}</td>
         <td><span class="code">${{safe(familyLabel)}}</span><div class="muted">Família do produto</div></td>
         <td class="text-cell"><div class="copyline"><span class="code">${{safe(group.familyId)}}</span>${{copyButton(group.familyId, 'Família')}}</div><div class="title">Resumo de ${{num(variationCount)}} variação(ões) e ${{num(group.children.length)}} condição(ões)</div></td>
-        <td><span class="summary-chip">FAMÍLIA</span></td>
+        <td>${{groupedAbcBadge('FAMÍLIA', accountGroupAbc.family.get(String(group.familyId || '')))}}</td>
         <td class="text-cell">${{num(item.campaignCount)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div></td>
         <td class="text-cell">${{num(variationCount)}} MLBU(s)<div class="muted">${{num(group.children.length)}} MLB(s)</div></td>
         <td class="num">${{item.lastPrice ? brl(item.lastPrice) : '-'}}${{priceMetaLine(item, 'media vendida')}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
-        <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{brl(item.totalRevenue || 0)}}</td><td class="metrics-7d-cell">${{performance7dInline(group.children)}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
-        <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td><td class="num">${{pct(item.ctr || 0)}}</td><td class="num">${{pct(item.cvr || 0)}}</td><td class="num">${{tacosText(item)}}</td><td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
+        <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{revenueText(item)}}</td><td class="metrics-7d-cell">${{performance7dInline(group.children)}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
+        <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td><td class="num">${{ctrText(item)}}</td><td class="num">${{cvrText(item)}}</td><td class="num">${{tacosText(item)}}</td><td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
       </tr>`;
     }}
     function skuParentRow(sku, key, expanded) {{
@@ -5862,8 +6054,8 @@ def render_dashboard(data):
         <td class="text-cell">${{num(summary.campaignCount || 0)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div></td>
         <td class="text-cell">${{num(familyCount)}} família(s) · ${{num(variationCount)}} MLBU(s)<div class="muted">${{num(mlbCount)}} MLB(s)</div></td>
         <td class="num">${{currentOfferPrice(item) ? brl(currentOfferPrice(item)) : '-'}}<div class="muted">preço no snapshot Ads; não é consulta da promoção ativa</div><div class="muted">${{item.lastSalePrice ? 'ultima venda: ' + brl(item.lastSalePrice) : ''}}</div>${{priceMetaLine(item,'media vendida')}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
-        <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{brl(item.totalRevenue || 0)}}</td><td class="metrics-7d-cell">${{performance7dInline(children)}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
-        <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td><td class="num">${{pct(item.ctr || 0)}}</td><td class="num">${{pct(item.cvr || 0)}}</td><td class="num">${{tacosText(item)}}</td><td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
+        <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{revenueText(item)}}</td><td class="metrics-7d-cell">${{performance7dInline(children)}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
+        <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td><td class="num">${{ctrText(item)}}</td><td class="num">${{cvrText(item)}}</td><td class="num">${{tacosText(item)}}</td><td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
       </tr>`;
     }}
     function productGroupNote(optionCount) {{
@@ -5888,6 +6080,29 @@ def render_dashboard(data):
         groups.get(key).children.push(item);
       }});
       return [...groups.values()];
+    }}
+    function abcByAccountGroups(groups, idField) {{
+      const ranked = groups.map(group => ({{
+        id: String(group[idField] || ''),
+        revenue: group.children.reduce((sum, item) => sum + (Number(item.totalRevenue) || 0), 0)
+      }})).sort((a, b) => b.revenue - a.revenue);
+      const total = ranked.reduce((sum, group) => sum + group.revenue, 0);
+      const classes = new Map();
+      let cumulative = 0;
+      for (const group of ranked) {{
+        cumulative += group.revenue;
+        if (group.id) classes.set(group.id, total ? (cumulative / total <= 0.80 ? 'A' : cumulative / total <= 0.95 ? 'B' : 'C') : 'C');
+      }}
+      return classes;
+    }}
+    const accountGroupAbc = {{
+      family: abcByAccountGroups(splitByFamily(DATA.items || []), 'familyId'),
+      mlbu: abcByAccountGroups(splitByMlbu(DATA.items || []), 'parentId')
+    }};
+    function groupedAbcBadge(label, value) {{
+      return value
+        ? `<span class="${{abcClass(value)}}" title="Curva ABC pelo faturamento do grupo no período, comparada com todos os grupos deste nível na conta; independente do filtro atual">${{safe(label)}} ${{value}}</span>`
+        : `<span class="summary-chip">${{safe(label)}} N/D</span>`;
     }}
     function splitHybrid(rows) {{
       const groups = new Map();
@@ -6064,9 +6279,9 @@ def render_dashboard(data):
         <td class="text-cell">${{safe(item.campaign || item.adsCampaigns || 'Sem campanha')}}<div class="muted">${{safe(item.campaignStatus || '')}}</div>${{campaignMode ? '' : campaignConfigInline(item)}}</td>
         <td class="text-cell">${{safe(item.conditionLabel || 'Sem vinculo MLBU')}}<div class="muted">${{safe(item.catalogLabel || '')}}</div></td>
         <td class="num">${{currentOfferPrice(item) ? brl(currentOfferPrice(item)) : 'N/D'}}<div class="muted">${{['verified_legacy_multisku', 'verified_official_quote'].includes(item.priceStatus) ? 'preço efetivo oficial do MLB; validado ' + safe(item.priceUpdatedAt) : item.priceStatus === 'pending_legacy_quote' ? 'preço atual pendente de revalidação da API' : 'preço no snapshot Ads; não é consulta da promoção ativa'}}</div><div class="muted">${{item.lastSalePrice ? 'ultima venda: ' + brl(item.lastSalePrice) : ''}}</div>${{priceMetaLine(item, 'media vendida')}}${{historicalGrossProfitHtml(item)}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
-        <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{brl(item.totalRevenue || 0)}}</td><td class="metrics-7d-cell">${{performance7dInline(item)}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
+        <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{revenueText(item)}}</td><td class="metrics-7d-cell">${{performance7dInline(item)}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
         <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td>
-        <td class="num">${{pct(item.ctr || 0)}}<div class="muted">${{safe(item.ctrClass || '')}}</div></td><td class="num">${{pct(item.cvr || 0)}}<div class="muted">${{safe(item.cvrClass || '')}}</div></td>
+        <td class="num">${{ctrText(item)}}<div class="muted">${{safe(item.ctrClass || '')}}</div></td><td class="num">${{cvrText(item)}}<div class="muted">${{safe(item.cvrClass || '')}}</div></td>
         <td class="num">${{tacosText(item)}}<div class="muted">${{safe(tacosNote)}}</div></td><td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
       </tr>
       <tr class="decision-row"><td colspan="18"><div class="decision-wrap">

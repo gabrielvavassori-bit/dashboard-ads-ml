@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import hmac
 import importlib
+import io
 import json
 import os
 import pathlib
@@ -12,8 +13,10 @@ import sys
 import tempfile
 import threading
 import unittest
-from datetime import date, timedelta
+import zipfile
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
+from xml.sax.saxutils import escape as xml_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse, urlencode
@@ -63,6 +66,60 @@ class DashAdsBridgeResponseTests(unittest.TestCase):
         self.assertIsNone(decoded)
         self.assertIn("json_invalido", error)
         self.assertIn("content_type=text/html", error)
+
+
+class PasswordResetEmailTransportTests(unittest.TestCase):
+    def test_resend_request_uses_accepted_user_agent(self):
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, *_args):
+                return b'{"id":"test-email-id"}'
+
+        def send(request, timeout):
+            self.assertEqual(request.get_header("User-agent"), "curl/8.0")
+            self.assertEqual(request.get_method(), "POST")
+            self.assertEqual(timeout, 10)
+            return Response()
+
+        with patch.object(app, "RESEND_API_KEY", "test-key"), \
+             patch.object(app, "RESET_EMAIL_FROM", "Test <test@example.com>"), \
+             patch.object(app, "APP_PUBLIC_URL", "https://example.com"), \
+             patch.object(app, "urlopen", side_effect=send):
+            self.assertTrue(app._send_password_reset_email("recipient@example.com", "test-token"))
+
+    def test_self_signup_email_contains_only_activation_link(self):
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, *_args):
+                return b'{"id":"test-signup-email"}'
+
+        def send(request, timeout):
+            payload = json.loads(request.data)
+            self.assertEqual(request.get_header("User-agent"), "curl/8.0")
+            self.assertEqual(timeout, 10)
+            self.assertIn("/ativar-conta?token=signup-token", payload["html"])
+            self.assertNotIn("/redefinir-senha", payload["html"])
+            return Response()
+
+        with patch.object(app, "RESEND_API_KEY", "test-key"), \
+             patch.object(app, "RESET_EMAIL_FROM", "Test <test@example.com>"), \
+             patch.object(app, "APP_PUBLIC_URL", "https://example.com"), \
+             patch.object(app, "urlopen", side_effect=send):
+            self.assertTrue(app._send_self_signup_email("recipient@example.com", "signup-token"))
 
 
 
@@ -321,6 +378,139 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(user["access_origin"], "manual_promoted_eduzz")
         self.assertEqual(user["eduzz_contract_id"], "contract-1")
 
+    def test_confirmed_self_signup_is_promoted_by_signed_paid_event_without_duplicate(self):
+        email = "confirmed-offline@example.com"
+        self.assertTrue(db.save_self_signup_token(email, "Cliente Offline", "confirmed-token", "test-ip"))
+        self.assertTrue(db.redeem_self_signup_token("confirmed-token", auth.hash_password("SenhaSegura123!")))
+        before = db.get_user_by_email(email)
+        event = payload("promote-104", "myeduzz.invoice_paid")
+        event["data"]["buyer"]["email"] = email
+        event["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(event)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertEqual(webhook.process_event(raw, signature)["message"], "Evento ja processado")
+        after = db.get_user_by_email(email)
+        self.assertEqual(after["id"], before["id"])
+        self.assertEqual(after["password_hash"], before["password_hash"])
+        self.assertEqual(after["access_origin"], "eduzz")
+        self.assertEqual(after["eduzz_buyer_id"], "buyer-1")
+        self.assertEqual(after["eduzz_contract_id"], "contract-1")
+        self.assertEqual(after["status"], "active")
+        self.assertTrue(auth.user_is_active(after))
+        self.assertTrue(auth.user_can_use_offline(after))
+        conn = db.get_conn()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM users WHERE email=?", (email,)).fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_older_revocation_cannot_downgrade_newer_paid_event(self):
+        paid = payload("paid-newer-104", "myeduzz.invoice_paid")
+        paid["sentDate"] = "2026-12-03T11:00:00Z"
+        raw, signature = signed(paid)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        old = payload("expired-older-104", "myeduzz.invoice_expired")
+        old["data"]["contract"]["status"] = "expired"
+        old["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(old)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertEqual(db.get_user_by_email("cliente@example.com")["status"], "active")
+        self.assertEqual(db.get_webhook_event("expired-older-104")["error"], "older_or_undated_event")
+
+    def test_newer_expiration_blocks_online_without_removing_user(self):
+        paid = payload("paid-first-104", "myeduzz.invoice_paid")
+        paid["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(paid)
+        webhook.process_event(raw, signature)
+        user_id = db.get_user_by_email("cliente@example.com")["id"]
+        expired = payload("expired-later-104", "myeduzz.invoice_expired")
+        expired["data"]["contract"]["status"] = "expired"
+        expired["sentDate"] = "2026-12-03T11:00:00Z"
+        raw, signature = signed(expired)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        user = db.get_user_by_email("cliente@example.com")
+        self.assertEqual(user["id"], user_id)
+        self.assertEqual(user["status"], "expired")
+        self.assertFalse(auth.user_is_active(user))
+        self.assertTrue(auth.user_can_use_offline(user))
+
+    def test_conflicting_eduzz_identity_is_recorded_without_cross_account_changes(self):
+        original = payload("identity-first-104", "myeduzz.invoice_paid")
+        raw, signature = signed(original)
+        webhook.process_event(raw, signature)
+        conflicting = payload("identity-conflict-104", "myeduzz.invoice_paid")
+        conflicting["data"]["buyer"]["id"] = "other-buyer"
+        raw, signature = signed(conflicting)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        user = db.get_user_by_email("cliente@example.com")
+        self.assertEqual(user["eduzz_buyer_id"], "buyer-1")
+        self.assertEqual(db.get_webhook_event("identity-conflict-104")["error"], "buyer_id_mismatch")
+        wrong_email = payload("identity-other-email-104", "myeduzz.invoice_paid")
+        wrong_email["data"]["buyer"]["email"] = "another@example.com"
+        raw, signature = signed(wrong_email)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertIsNone(db.get_user_by_email("another@example.com"))
+        self.assertEqual(db.get_webhook_event("identity-other-email-104")["error"], "eduzz_id_owned_by_another_user")
+
+    def test_old_contract_revocation_does_not_cancel_new_contract(self):
+        first = payload("first-contract-104", "myeduzz.invoice_paid")
+        first["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(first)
+        webhook.process_event(raw, signature)
+        renewed = payload("renewed-contract-104", "myeduzz.invoice_paid")
+        renewed["data"]["contract"]["id"] = "contract-2"
+        renewed["sentDate"] = "2026-12-03T11:00:00Z"
+        raw, signature = signed(renewed)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        old = payload("old-contract-canceled-104", "myeduzz.invoice_canceled")
+        old["data"]["contract"]["status"] = "canceled"
+        old["sentDate"] = "2026-12-03T12:00:00Z"
+        raw, signature = signed(old)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        user = db.get_user_by_email("cliente@example.com")
+        self.assertEqual(user["eduzz_contract_id"], "contract-2")
+        self.assertEqual(user["status"], "active")
+        self.assertEqual(db.get_webhook_event("old-contract-canceled-104")["error"], "contract_id_mismatch")
+
+    def test_revocation_cannot_block_unbound_offline_signup(self):
+        email = "offline-unbound@example.com"
+        self.assertTrue(db.save_self_signup_token(email, "Cliente Gratuito", "unbound-token", "test-ip"))
+        self.assertTrue(db.redeem_self_signup_token("unbound-token", auth.hash_password("SenhaSegura123!")))
+        before = db.get_user_by_email(email)
+        event = payload("unbound-cancel-104", "myeduzz.invoice_canceled")
+        event["data"]["contract"]["status"] = "canceled"
+        event["data"]["buyer"]["email"] = email
+        raw, signature = signed(event)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        after = db.get_user_by_email(email)
+        self.assertEqual(after["id"], before["id"])
+        self.assertEqual(after["status"], before["status"])
+        self.assertEqual(db.get_webhook_event("unbound-cancel-104")["error"], "subscription_not_bound")
+
+    def test_invoice_expired_without_contract_loss_does_not_revoke_paid_subscription(self):
+        paid = payload("invoice-current-paid-104", "myeduzz.invoice_paid")
+        paid["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(paid)
+        webhook.process_event(raw, signature)
+        old_invoice = payload("invoice-older-expired-104", "myeduzz.invoice_expired")
+        old_invoice["sentDate"] = "2026-12-03T11:00:00Z"
+        raw, signature = signed(old_invoice)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertEqual(db.get_user_by_email("cliente@example.com")["status"], "active")
+        self.assertEqual(db.get_webhook_event("invoice-older-expired-104")["error"], "contract_status_unproven")
+
+    def test_undated_event_cannot_switch_contract(self):
+        first = payload("dated-first-104", "myeduzz.invoice_paid")
+        first["sentDate"] = "2026-12-03T10:00:00Z"
+        raw, signature = signed(first)
+        webhook.process_event(raw, signature)
+        undated = payload("undated-second-104", "myeduzz.invoice_paid")
+        undated["data"]["contract"]["id"] = "contract-2"
+        raw, signature = signed(undated)
+        self.assertEqual(webhook.process_event(raw, signature)["status"], 200)
+        self.assertEqual(db.get_user_by_email("cliente@example.com")["eduzz_contract_id"], "contract-1")
+        self.assertEqual(db.get_webhook_event("undated-second-104")["error"], "undated_contract_change")
+
     def test_invalid_signature_is_rejected(self):
         raw, _ = signed(payload("event-signature", "myeduzz.invoice_paid"))
         result = webhook.process_event(raw, "invalid")
@@ -528,11 +718,11 @@ class IntegrationTests(unittest.TestCase):
         eduzz_api.request_json = lambda path, params=None: {
             "items": [
                 {
-                    "id": "contract-reactivate",
+                    "id": "contract-old",
                     "status": "upToDate",
                     "productId": "3032224",
                     "customer": {
-                        "id": "buyer-new",
+                        "id": "buyer-old",
                         "name": "Cliente Reativado",
                         "email": "reativar@example.com",
                     },
@@ -664,10 +854,103 @@ class AdminRecoveryObservabilityTests(unittest.TestCase):
         self.assertIn("Nenhuma acao de coleta foi iniciada", rendered)
 
 
+class OfflineAccessMigrationTests(unittest.TestCase):
+    def test_legacy_billing_cancellation_remains_offline_and_admin_suspension_stays_blocked(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_path = pathlib.Path(temp_dir) / "legacy.db"
+            legacy_schema = db.SCHEMA.replace(
+                "    admin_access_blocked INTEGER NOT NULL DEFAULT 0,   -- bloqueio explicito; independe da Eduzz\n", ""
+            )
+            conn = sqlite3.connect(legacy_path)
+            try:
+                conn.executescript(legacy_schema)
+                for user_id, email in ((1, "billing-legacy@example.com"), (2, "admin-legacy@example.com"),
+                                       (3, "unknown-legacy@example.com"), (4, "admin-then-billing@example.com"),
+                                       (5, "admin-lifted-then-billing@example.com"),
+                                       (6, "admin-then-billing-reactivated@example.com")):
+                    conn.execute(
+                        "INSERT INTO users(id,email,access_origin,status,created_at,updated_at) VALUES(?,?,'eduzz','suspended',1,1)",
+                        (user_id, email),
+                    )
+                conn.execute(
+                    "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(1,'webhook.myeduzz.invoice_canceled','suspended',1)"
+                )
+                conn.execute(
+                    "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(2,'admin.set_status:suspended','admin',1)"
+                )
+                conn.execute("INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(4,'admin.set_status:suspended','admin',1)")
+                conn.execute("INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(4,'webhook.myeduzz.invoice_canceled','suspended',2)")
+                conn.execute("INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(5,'admin.set_status:suspended','admin',1)")
+                conn.execute("INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(5,'admin.set_status:active','admin',2)")
+                conn.execute("INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(5,'webhook.myeduzz.invoice_canceled','suspended',3)")
+                conn.execute("UPDATE users SET status='active' WHERE id=6")
+                conn.execute("INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(6,'admin.set_status:suspended','admin',1)")
+                conn.execute("INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(6,'eduzz.reconcile_active','active',2)")
+                conn.commit()
+            finally:
+                conn.close()
+            with patch.object(db, "DB_PATH", legacy_path):
+                db.init_db()
+                self.assertTrue(auth.user_can_use_offline(db.get_user_by_id(1)))
+                self.assertFalse(auth.user_can_use_offline(db.get_user_by_id(2)))
+                self.assertFalse(auth.user_can_use_offline(db.get_user_by_id(3)))
+                self.assertFalse(auth.user_can_use_offline(db.get_user_by_id(4)))
+                self.assertTrue(auth.user_can_use_offline(db.get_user_by_id(5)))
+                self.assertFalse(auth.user_is_active(db.get_user_by_id(6)))
+
+
+class UsageCounterTests(unittest.TestCase):
+    def test_utc_30_day_boundary_dedupe_and_isolation(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(db, "DB_PATH", pathlib.Path(directory) / "usage.db"):
+            db.init_db()
+            owner = db.upsert_manual_user("usage-owner@example.com", "Owner")
+            other = db.upsert_manual_user("usage-other@example.com", "Other")
+            db.create_session(owner, "owner-session", "", "")
+            db.create_session(other, "other-session", "", "")
+            db.set_user_ml_slot_limit(owner, 2)
+            first_account = db.upsert_user_ml_link(owner, "owner-one", slot_number=1)
+            second_account = db.upsert_user_ml_link(owner, "owner-two", slot_number=2)
+            other_account = db.upsert_user_ml_link(other, "other-one", slot_number=1)
+            as_of = int(datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp())
+            cutoff = as_of - 30 * 86400
+            self.assertTrue(db.record_user_usage(owner, "offline", "owner-session", occurred_at=cutoff - 1))
+            self.assertTrue(db.record_user_usage(owner, "offline", "owner-session", occurred_at=cutoff))
+            self.assertTrue(db.record_user_usage(other, "offline", "other-session", occurred_at=as_of))
+            self.assertTrue(db.record_user_usage(owner, "online", "owner-session", first_account, occurred_at=as_of))
+            self.assertFalse(db.record_user_usage(owner, "online", "owner-session", first_account, occurred_at=as_of))
+            self.assertTrue(db.record_user_usage(owner, "online", "owner-session", second_account, occurred_at=as_of))
+            self.assertFalse(db.record_user_usage(owner, "online", "owner-session", other_account, occurred_at=as_of))
+            self.assertFalse(db.record_user_usage(owner, "online", "other-session", first_account, occurred_at=as_of))
+            stats = db.usage_stats_for_users([owner], as_of=as_of)
+            self.assertEqual(set(stats), {owner})
+            self.assertEqual(stats[owner]["offline_30d"], 1)
+            self.assertEqual(stats[owner]["online_30d"], 2)
+            self.assertEqual(stats[owner]["last_offline_at"], cutoff)
+            self.assertTrue(db.record_user_usage(owner, "online", "owner-session", first_account, occurred_at=as_of + 86400))
+            self.assertEqual(db.usage_stats_for_users([owner], as_of=as_of + 86400)[owner]["online_30d"], 3)
+            conn = db.get_conn()
+            try:
+                stored = conn.execute("SELECT session_digest FROM usage_events WHERE mode='online' LIMIT 1").fetchone()
+                self.assertNotEqual(stored["session_digest"], "owner-session")
+            finally:
+                conn.close()
+            db.create_session(owner, "admin-impersonation", "", "", replace_existing=False,
+                              impersonated_by_admin="admin@example.com")
+            self.assertFalse(db.record_user_usage(owner, "offline", "admin-impersonation", occurred_at=as_of))
+            self.assertEqual(db.usage_stats_for_users([owner], as_of=as_of)[owner]["offline_30d"], 1)
+
+
 class HTTPRouteTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         db.init_db()
+        # This suite shares one temporary database across modules in discovery.
+        # Keep signup throttling fixtures local to these HTTP route tests.
+        conn = db.get_conn()
+        try:
+            conn.execute("DELETE FROM self_signup_tokens")
+        finally:
+            conn.close()
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.base_url = f"http://127.0.0.1:{cls.server.server_port}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -691,11 +974,14 @@ class HTTPRouteTests(unittest.TestCase):
         self._governance_rule_loader.stop()
 
     def _login_cookie(self, email="cliente@example.com"):
+        # Cada usuario de teste representa uma identidade Eduzz distinta.
+        fixture_id = "1" if email == "cliente@example.com" else hashlib.sha256(email.encode()).hexdigest()[:12]
+        existing = db.get_user_by_email(email)
         user_id = db.upsert_user_from_webhook(
             email=email,
             name="Cliente Teste",
-            buyer_id="buyer-1",
-            contract_id="contract-1",
+            buyer_id=existing["eduzz_buyer_id"] if existing and existing["eduzz_buyer_id"] else f"buyer-{fixture_id}",
+            contract_id=existing["eduzz_contract_id"] if existing and existing["eduzz_contract_id"] else f"contract-{fixture_id}",
             plan="ADS ML",
             status="active",
             expires_at=None,
@@ -715,6 +1001,281 @@ class HTTPRouteTests(unittest.TestCase):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
         return build_opener(NoRedirect)
+
+    @staticmethod
+    def _minimal_xlsx(sheet_name, rows):
+        """Small valid OOXML workbook for the public upload seam; no external fixture."""
+        ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        cells = []
+        for row_number, values in rows:
+            row_cells = "".join(
+                f'<c r="{chr(64 + column)}{row_number}" t="inlineStr"><is><t>{xml_escape(str(value))}</t></is></c>'
+                for column, value in values.items()
+            )
+            cells.append(f'<row r="{row_number}">{row_cells}</row>')
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as workbook:
+            workbook.writestr("xl/workbook.xml", (
+                f'<workbook xmlns="{ns}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                f'<sheets><sheet name="{xml_escape(sheet_name)}" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ))
+            workbook.writestr("xl/_rels/workbook.xml.rels", (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Target="worksheets/sheet1.xml" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"/>'
+                '</Relationships>'
+            ))
+            workbook.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{ns}"><sheetData>{"".join(cells)}</sheetData></worksheet>')
+        return stream.getvalue()
+
+    def test_self_signup_requires_email_proof_then_opens_offline_only(self):
+        email = "new-offline-user@example.com"
+        with urlopen(f"{self.base_url}/cadastro", timeout=5) as response:
+            signup_page = response.read()
+            self.assertIn(b"Criar conta gratuita", signup_page)
+            self.assertIn(b'<input type="text" name="name"', signup_page)
+            self.assertIn(b'name="phone"', signup_page)
+            self.assertIn(b'name="cnpj"', signup_page)
+
+        delivered = []
+        with patch.object(app, "_send_self_signup_email", side_effect=lambda address, token: delivered.append((address, token)) or True):
+            request = Request(
+                f"{self.base_url}/cadastro",
+                data=urlencode({"name": "Cliente Offline", "email": email,
+                                "phone": "(11) 99999-1234", "cnpj": "00.000.000/E08G-12"}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urlopen(request, timeout=5) as response:
+                self.assertIn(b"verifique", response.read().lower())
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0][0], email)
+
+        token = delivered[0][1]
+        opener = self._no_redirect_opener()
+        login_before = Request(
+            f"{self.base_url}/login",
+            data=urlencode({"email": email, "password": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as denied:
+            opener.open(login_before, timeout=5)
+        self.assertEqual(denied.exception.code, 401)
+        denied.exception.close()
+
+        with urlopen(f"{self.base_url}/ativar-conta?{urlencode({'token': token})}", timeout=5) as response:
+            self.assertIn(b"Definir senha", response.read())
+        activate = Request(
+            f"{self.base_url}/ativar-conta",
+            data=urlencode({"token": token, "password": "SenhaSegura123!", "password2": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urlopen(activate, timeout=5) as response:
+            self.assertIn(b"Conta ativada", response.read())
+        user = db.get_user_by_email(email)
+        self.assertEqual(user["phone"], "11999991234")
+        self.assertEqual(user["cnpj"], "00000000E08G12")
+        conn = db.get_conn()
+        try:
+            self.assertEqual(tuple(conn.execute("SELECT phone,cnpj FROM self_signup_tokens WHERE email=?", (email,)).fetchone()), (None, None))
+        finally:
+            conn.close()
+
+        with self.assertRaises(HTTPError) as reused:
+            urlopen(activate, timeout=5)
+        self.assertEqual(reused.exception.code, 400)
+        reused.exception.close()
+
+        with self.assertRaises(HTTPError) as logged_in:
+            opener.open(login_before, timeout=5)
+        self.assertEqual(logged_in.exception.code, 302)
+        cookie = logged_in.exception.headers.get("Set-Cookie", "").split(";", 1)[0]
+        logged_in.exception.close()
+        with urlopen(Request(f"{self.base_url}/", headers={"Cookie": cookie}), timeout=5) as response:
+            home = response.read().decode()
+        self.assertIn("Modo offline", home)
+        self.assertNotIn("Abrir online beta", home)
+        self.assertIn('href="/online">Conhecer modo online</a>', home)
+        with self.assertRaises(HTTPError) as online:
+            urlopen(Request(f"{self.base_url}/online?confirmed=1", headers={"Cookie": cookie}), timeout=5)
+        self.assertEqual(online.exception.code, 403)
+        self.assertIn("Nao, continuar no offline", online.exception.read().decode())
+        online.exception.close()
+
+        for path in ("/contas", "/ml-link/start", "/inteligencia-vendas", "/online/consolidado", "/api/promotions", "/api/finance-profile"):
+            with self.subTest(path=path), self.assertRaises(HTTPError) as blocked:
+                urlopen(Request(f"{self.base_url}{path}", headers={"Cookie": cookie}), timeout=5)
+            self.assertEqual(blocked.exception.code, 403)
+            blocked.exception.close()
+
+        admin_cookie = self._admin_cookie()
+        with urlopen(Request(f"{self.base_url}/admin?q={email}", headers={"Cookie": admin_cookie}), timeout=5) as response:
+            admin_page = response.read().decode()
+        self.assertIn(email, admin_page)
+        self.assertIn("Cadastro proprio", admin_page)
+
+    def test_self_signup_existing_email_is_not_claimed_or_disclosed(self):
+        existing = "already-eduzz@example.com"
+        self._login_cookie(existing)
+        sent = []
+        with patch.object(app, "_send_self_signup_email", side_effect=lambda address, token: sent.append(address) or True):
+            bodies = []
+            for email in (existing, "fresh-for-neutral-response@example.com"):
+                request = Request(
+                    f"{self.base_url}/cadastro",
+                    data=urlencode({"name": "Mesmo Nome", "email": email}).encode(),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urlopen(request, timeout=5) as response:
+                    bodies.append(response.read())
+        self.assertEqual(bodies[0], bodies[1])
+        self.assertEqual(sent, ["fresh-for-neutral-response@example.com"])
+
+    def test_self_signup_expired_link_and_request_limit(self):
+        email = "signup-limit@example.com"
+        delivered = []
+        with patch.object(app, "_send_self_signup_email", side_effect=lambda address, token: delivered.append(token) or True):
+            for _ in range(4):
+                request = Request(
+                    f"{self.base_url}/cadastro",
+                    data=urlencode({"name": "Limite", "email": email}).encode(),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urlopen(request, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+        self.assertEqual(len(delivered), 3)
+
+        expired = "expired-signup-link"
+        self.assertTrue(db.save_self_signup_token("expired-signup@example.com", "Expirado", expired, "other-test-ip", ttl_seconds=-1))
+        with urlopen(f"{self.base_url}/ativar-conta?token={expired}", timeout=5) as response:
+            self.assertIn(b"Link invalido ou expirado", response.read())
+        request = Request(
+            f"{self.base_url}/ativar-conta",
+            data=urlencode({"token": expired, "password": "SenhaSegura123!", "password2": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as blocked:
+            urlopen(request, timeout=5)
+        self.assertEqual(blocked.exception.code, 400)
+        blocked.exception.close()
+
+    def test_self_signup_failed_delivery_and_bad_password_attempts_never_activate(self):
+        failed_token = []
+        with patch.object(app, "_send_self_signup_email", side_effect=lambda address, token: failed_token.append(token) or False):
+            request = Request(
+                f"{self.base_url}/cadastro",
+                data=urlencode({"name": "Sem Entrega", "email": "undelivered-signup@example.com"}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        self.assertFalse(db.self_signup_token_valid(failed_token[0]))
+        self.assertIsNone(db.get_user_by_email("undelivered-signup@example.com"))
+
+        token = "too-many-bad-signup-passwords"
+        self.assertTrue(db.save_self_signup_token("bad-attempts@example.com", "Tentativas", token, "attempts-test-ip"))
+        for _ in range(5):
+            request = Request(
+                f"{self.base_url}/ativar-conta",
+                data=urlencode({"token": token, "password": "short", "password2": "short"}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as blocked:
+                urlopen(request, timeout=5)
+            self.assertEqual(blocked.exception.code, 400)
+            blocked.exception.close()
+        self.assertFalse(db.self_signup_token_valid(token))
+        self.assertFalse(db.redeem_self_signup_token(token, auth.hash_password("SenhaSegura123!")))
+        self.assertIsNone(db.get_user_by_email("bad-attempts@example.com"))
+
+    def test_self_signup_user_can_generate_offline_dashboard_without_persisting_uploads(self):
+        email = "self-upload@example.com"
+        token = "self-upload-verification-token"
+        self.assertTrue(db.save_self_signup_token(email, "Usuario Offline", token, "upload-test-ip"))
+        self.assertTrue(db.redeem_self_signup_token(token, auth.hash_password("SenhaSegura123!")))
+        login = Request(
+            f"{self.base_url}/login",
+            data=urlencode({"email": email, "password": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as logged_in:
+            self._no_redirect_opener().open(login, timeout=5)
+        cookie = logged_in.exception.headers.get("Set-Cookie", "").split(";", 1)[0]
+        logged_in.exception.close()
+
+        sales = self._minimal_xlsx("Vendas BR", [
+            (6, {1: "SKU", 2: "# de anúncio", 3: "Data de venda", 4: "Unidades", 5: "Receita por produtos (BRL)", 6: "Título do anúncio", 7: "Preço unitário de venda do anúncio (BRL)"}),
+            (7, {1: "SKU-TESTE", 2: "MLB123456", 3: "1 de dezembro de 2026 09:00 hs.", 4: "1", 5: "100", 6: "Produto teste", 7: "100"}),
+        ])
+        ads = self._minimal_xlsx("Relatório Anúncios patrocinados", [
+            (2, {3: "Campanha", 4: "Título do anúncio patrocinado", 5: "Código do anúncio", 6: "Status", 7: "Impressões", 8: "Cliques", 12: "Receita", 13: "Investimento", 18: "Vendas por publicidade", 19: "Receita por vendas diretas", 20: "Receita por vendas indiretas"}),
+            (3, {1: "01-nov-2026", 2: "01-dez-2026", 3: "Campanha teste", 4: "Produto teste", 5: "MLB123456", 6: "Ativo", 7: "1000", 8: "20", 12: "50", 13: "10", 18: "1", 19: "50", 20: "0"}),
+        ])
+        boundary = b"self-signup-upload-boundary"
+        body = b""
+        for field, filename, content in (("sales", "vendas.xlsx", sales), ("ads", "ads.xlsx", ads)):
+            body += b"--" + boundary + b"\r\n"
+            body += f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'.encode()
+            body += b"Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+            body += content + b"\r\n"
+        body += b"--" + boundary + b"--\r\n"
+        before = set(pathlib.Path(TEST_DIR.name).rglob("*.xlsx"))
+        request = Request(
+            f"{self.base_url}/gerar",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary.decode()}", "Cookie": cookie},
+            method="POST",
+        )
+        with patch.object(db, "get_active_ml_link_for_user", return_value={"client_id": "another-client", "advertiser_id": "123"}), \
+             patch.object(app, "_build_online_beta_payload", side_effect=AssertionError("online cache leaked to free user")):
+            with urlopen(request, timeout=10) as response:
+                output = response.read().decode()
+                self.assertEqual(response.status, 200)
+        self.assertTrue("Produto teste" in output, "offline output omitted product title")
+        self.assertTrue("MLB123456" in output, "offline output omitted item identifier")
+        self.assertEqual(before, set(pathlib.Path(TEST_DIR.name).rglob("*.xlsx")))
+        usage = db.usage_stats_for_users([db.get_user_by_email(email)["id"]])[db.get_user_by_email(email)["id"]]
+        self.assertEqual(usage["offline_30d"], 1)
+        self.assertEqual(usage["online_30d"], 0)
+        with urlopen(Request(f"{self.base_url}/admin?q={email}", headers={"Cookie": self._admin_cookie()}), timeout=5) as response:
+            admin_page = response.read().decode()
+        self.assertIn("Uso (30 dias UTC)", admin_page)
+        self.assertIn("<b>Offline:</b> 1", admin_page)
+
+    def test_rejected_offline_upload_does_not_count_usage(self):
+        user_id, cookie = self._login_cookie("usage-rejected-105@example.com")
+        request = Request(
+            f"{self.base_url}/gerar", data=b"invalid",
+            headers={"Content-Type": "multipart/form-data; boundary=missing", "Cookie": cookie}, method="POST",
+        )
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(request, timeout=5)
+        self.assertEqual(rejected.exception.code, 400)
+        rejected.exception.close()
+        self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["offline_30d"], 0)
+
+    def test_self_signup_eduzz_upgrade_preserves_identity_and_releases_free_entitlement_block(self):
+        email = "later-buyer@example.com"
+        token = "buyer-signup-token"
+        self.assertTrue(db.save_self_signup_token(email, "Cliente Gratuito", token, "upgrade-test-ip"))
+        self.assertTrue(db.redeem_self_signup_token(token, auth.hash_password("SenhaSegura123!")))
+        before = db.get_user_by_email(email)
+        self.assertEqual(before["beta_enabled"], 0)
+        user_id = db.upsert_user_from_webhook(email, "Cliente Pago", "buyer-101", "contract-101", "online", "active", None)
+        after = db.get_user_by_email(email)
+        self.assertEqual(user_id, before["id"])
+        self.assertEqual(after["password_hash"], before["password_hash"])
+        self.assertEqual(after["access_origin"], "eduzz")
+        self.assertIsNone(after["beta_enabled"])
+        self.assertEqual(after["sales_enabled"], 1)
 
     def test_promotions_api_requires_authenticated_user(self):
         for path, method in (
@@ -1137,8 +1698,8 @@ class HTTPRouteTests(unittest.TestCase):
             thread.join(timeout=3)
 
     def test_online_renders_dash_ads_when_link_exists(self):
-        user_id, cookie = self._login_cookie("linked@example.com")
-        db.upsert_user_ml_link(
+        user_id, cookie = self._login_cookie("usage-online-105@example.com")
+        account_id = db.upsert_user_ml_link(
             user_id,
             client_id="conta-ativa",
             ml_user_id="14252670",
@@ -1172,6 +1733,14 @@ class HTTPRouteTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(syntax.returncode, 0, syntax.stderr)
+            self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["online_30d"], 1)
+            for path in ("/online?confirmed=1", "/online?confirmed=1&period=7d"):
+                with urlopen(Request(f"{self.base_url}{path}", headers={"Cookie": cookie}), timeout=5) as repeated:
+                    self.assertEqual(repeated.status, 200)
+                    repeated.read()
+            self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["online_30d"], 1)
+            self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["last_online_at"] is not None, True)
+            self.assertEqual(db.get_ml_account_for_user(user_id, account_id)["id"], account_id)
         finally:
             app._build_online_dashboard_data = original
 
@@ -1206,6 +1775,7 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertIn("2026-07-01 a 2026-07-30", body)
         for forbidden in ("Receita Total", "Gerar excel", "Baixar HTML", "data-view-mode", "Ver leitura", "setTimeout", "R$"):
             self.assertNotIn(forbidden, body)
+        self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["online_30d"], 0)
 
     def test_online_repair_pending_retries_without_rendering_financial_values(self):
         user_id, cookie = self._login_cookie("integrity-pending@example.com")
@@ -1529,6 +2099,145 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertEqual(raised.exception.headers.get("Location"), "/online?confirmed=1")
         raised.exception.close()
 
+    def test_reconnect_rejects_wrong_ml_identity_without_replacing_slot(self):
+        user_id, _ = self._login_cookie("reconnect-identity@example.com")
+        db.upsert_user_ml_link(user_id, "conquistadistribuidora-6806", "1463556806")
+        state = "reconnect-wrong-identity"
+        db.save_ml_link_state(
+            state, user_id, mode="reconnect",
+            expected_client_id="conquistadistribuidora-6806",
+            expected_ml_user_id="1463556806",
+        )
+        def attach(ml_user_id):
+            return Request(
+                f"{self.base_url}/internal/ml-link/attach",
+                data=json.dumps({"bridge_state": state, "client_id": "conquistadistribuidora-6806",
+                                 "ml_user_id": ml_user_id}).encode(),
+                headers={"Content-Type": "application/json",
+                         "X-Internal-Secret": os.environ["ML_LINK_ATTACH_SECRET"]},
+                method="POST",
+            )
+        with self.assertRaises(HTTPError) as raised:
+            urlopen(attach("another-seller"), timeout=5)
+        self.assertEqual(raised.exception.code, 409)
+        raised.exception.close()
+        self.assertIsNone(db.get_ml_link_state(state)["attached_at"])
+        with urlopen(attach("1463556806"), timeout=5) as response:
+            self.assertEqual(response.status, 200)
+        conn = db.get_conn()
+        try:
+            rows = conn.execute("SELECT * FROM user_ml_accounts WHERE user_id=?", (user_id,)).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ml_user_id"], "1463556806")
+
+    def test_ml_attach_rolls_back_slot_when_state_commit_fails(self):
+        user_id, _ = self._login_cookie("attach-atomic@example.com")
+        state = "attach-atomic-state"
+        db.save_ml_link_state(state, user_id)
+        original = db.upsert_user_ml_link
+        def fail_after_write(*args, **kwargs):
+            original(*args, **kwargs)
+            raise ValueError("simulated state failure")
+        with patch.object(db, "upsert_user_ml_link", side_effect=fail_after_write):
+            with self.assertRaisesRegex(ValueError, "simulated state failure"):
+                db.attach_ml_link_from_state(state, client_id="new-client", ml_user_id="123")
+        self.assertIsNone(db.get_ml_account_by_slot(user_id, 1))
+        self.assertIsNone(db.get_ml_link_state(state)["attached_at"])
+
+    def test_password_reset_is_single_use_expires_and_invalidates_sessions(self):
+        user_id, cookie = self._login_cookie("reset-single-use@example.com")
+        expired = "expired-reset-token"
+        self.assertTrue(db.save_password_reset_token(user_id, expired, ttl_seconds=-1))
+        self.assertFalse(db.password_reset_token_valid(expired))
+        token = "valid-reset-token"
+        self.assertTrue(db.save_password_reset_token(user_id, token))
+        new_hash = auth.hash_password("NovaSenha123!")
+        self.assertTrue(db.redeem_password_reset_token(token, new_hash))
+        self.assertFalse(db.redeem_password_reset_token(token, new_hash))
+        self.assertFalse(db.password_reset_token_valid(token))
+        conn = db.get_conn()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sessions WHERE user_id=?", (user_id,)).fetchone()[0], 0)
+        finally:
+            conn.close()
+
+    def test_password_reset_invalid_attempts_lock_link(self):
+        user_id, _ = self._login_cookie("reset-attempts@example.com")
+        token = "attempt-limit-token"
+        self.assertTrue(db.save_password_reset_token(user_id, token))
+        for _ in range(5):
+            db.record_password_reset_attempt(token)
+        self.assertFalse(db.password_reset_token_valid(token))
+        self.assertFalse(db.redeem_password_reset_token(token, auth.hash_password("NovaSenha123!")))
+
+    def test_password_reset_http_flow_changes_login_and_invalidates_old_session(self):
+        email = "reset-http-flow@example.com"
+        user_id, old_cookie = self._login_cookie(email)
+        captured = []
+
+        def capture_email(recipient, token):
+            captured.append((recipient, token))
+            return True
+
+        with patch.object(app, "_send_password_reset_email", side_effect=capture_email):
+            request = Request(
+                f"{self.base_url}/cadastrar",
+                data=urlencode({"email": email}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][0], email)
+        token = captured[0][1]
+
+        with urlopen(f"{self.base_url}/redefinir-senha?{urlencode({'token': token})}", timeout=5) as response:
+            self.assertIn(b"Salvar nova senha", response.read())
+
+        request = Request(
+            f"{self.base_url}/redefinir-senha",
+            data=urlencode({"token": token, "password": "NovaSenha123!", "password2": "NovaSenha123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urlopen(request, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn(b"Senha redefinida", response.read())
+        self.assertFalse(db.password_reset_token_valid(token))
+        self.assertIsNone(db.get_session(old_cookie.split("=", 1)[1]))
+        self.assertEqual(
+            [entry["action"] for entry in db.list_recent_audit_for_user(user_id)].count("password_reset.redeemed"),
+            1,
+        )
+
+        opener = self._no_redirect_opener()
+        for password, expected_status in (("123456", 401), ("NovaSenha123!", 302)):
+            request = Request(
+                f"{self.base_url}/login",
+                data=urlencode({"email": email, "password": password}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            try:
+                response = opener.open(request, timeout=5)
+            except HTTPError as exc:
+                response = exc
+            self.assertEqual(response.status, expected_status)
+            response.close()
+
+        request = Request(
+            f"{self.base_url}/redefinir-senha",
+            data=urlencode({"token": token, "password": "OutraSenha123!", "password2": "OutraSenha123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as raised:
+            urlopen(request, timeout=5)
+        self.assertEqual(raised.exception.code, 400)
+
     def test_admin_can_create_manual_access_with_expiration(self):
         admin_cookie = self._admin_cookie()
         payload = urlencode({
@@ -1762,6 +2471,7 @@ class HTTPRouteTests(unittest.TestCase):
                 "accountDailySeries": daily,
                 "items": [{"code": f"MLB{multiplier}", "sku": "SKU-IGUAL", "title": "Produto",
                            "totalRevenue": 100 * multiplier, "investment": 10 * multiplier,
+                           "adsRevenue": 20 * multiplier,
                            "units": 1, "orders": 1}],
             }, "")
 
@@ -2338,6 +3048,295 @@ class HTTPRouteTests(unittest.TestCase):
         sess = db.get_session(token)
         self.assertEqual(sess["status"], "expired")
         self.assertFalse(auth.user_is_active(sess))
+
+    def test_expired_eduzz_customer_can_log_in_offline_but_not_open_online(self):
+        email = "expired-offline-102@example.com"
+        user_id = db.upsert_user_from_webhook(
+            email=email, name="Cliente Vencido", buyer_id="buyer-102-expired",
+            contract_id="contract-102-expired", plan="ADS ML", status="active",
+            expires_at=int(app.time.time()) - 86400,
+        )
+        db.set_password(user_id, auth.hash_password("SenhaSegura123!"))
+        request = Request(
+            f"{self.base_url}/login",
+            data=urlencode({"email": email, "password": "SenhaSegura123!", "return_to": "/online"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST",
+        )
+        with self.assertRaises(HTTPError) as logged_in:
+            self._no_redirect_opener().open(request, timeout=5)
+        self.assertEqual(logged_in.exception.code, 302)
+        self.assertEqual(logged_in.exception.headers.get("Location"), "/")
+        cookie = logged_in.exception.headers.get("Set-Cookie", "").split(";", 1)[0]
+        logged_in.exception.close()
+        with urlopen(Request(f"{self.base_url}/", headers={"Cookie": cookie}), timeout=5) as response:
+            home = response.read().decode()
+        self.assertTrue("Modo offline" in home, "offline option not shown")
+        self.assertTrue("assinatura ativa" in home, "subscription explanation missing")
+        self.assertFalse("Abrir online beta" in home, "online option leaked")
+        self.assertIn('href="/online">Conhecer modo online</a>', home)
+        for path in ("/online?confirmed=1", "/contas", "/ml-link/start", "/beta/authorize", "/api/promotions", "/api/finance-profile"):
+            with self.subTest(path=path), self.assertRaises(HTTPError) as denied:
+                urlopen(Request(f"{self.base_url}{path}", headers={"Cookie": cookie}), timeout=5)
+            self.assertEqual(denied.exception.code, 403)
+            if path.startswith("/online"):
+                self.assertIn("renovar", denied.exception.read().decode().lower())
+            denied.exception.close()
+
+    def test_checkout_choice_requires_verified_official_offer_and_never_promises_unverified_trial(self):
+        user_id = db.upsert_user_from_webhook(
+            email="checkout-expired-103@example.com", name="Cliente Vencido",
+            buyer_id="buyer-103", contract_id="contract-103", plan="ADS ML",
+            status="expired", expires_at=None,
+        )
+        token = auth.new_session_token()
+        db.create_session(user_id, token, "127.0.0.1", "tests")
+        cookie = f"{auth.SESSION_COOKIE}={token}"
+        promotional_url = "https://chk.eduzz.com/trial-offer-103"
+        standard_url = "https://sun.eduzz.com/KW8ZVKJB01"
+
+        def read_choice():
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(f"{self.base_url}/online?confirmed=1", headers={"Cookie": cookie}), timeout=5)
+            self.assertEqual(denied.exception.code, 403)
+            page = denied.exception.read().decode()
+            denied.exception.close()
+            return page
+
+        with patch.dict(os.environ, {
+            "EDUZZ_CHECKOUT_URL": promotional_url,
+            "EDUZZ_CHECKOUT_OFFER_VERIFIED": "1",
+            "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": "1",
+            "EDUZZ_REACTIVATION_CHECKOUT_URL": "",
+            "EDUZZ_REACTIVATION_OFFER_VERIFIED": "",
+        }):
+            page = read_choice()
+            self.assertIn("Nao, continuar no offline", page)
+            self.assertNotIn(promotional_url, page)
+            self.assertNotIn("7 dias de teste", page)
+            self.assertIn("checkout promocional para novas assinaturas nao sera usado", page)
+
+        for invalid_url in (
+            "https://chk.eduzz.com.evil.example/offer",
+            "http://chk.eduzz.com/offer",
+            "https://chk.eduzz.com/",
+            "https://user:pass@chk.eduzz.com/offer",
+            "https://chk.eduzz.com:8443/offer",
+            "https://chk.eduzz.com/offer#fragment",
+        ):
+            with self.subTest(invalid_url=invalid_url), patch.dict(os.environ, {
+                "EDUZZ_CHECKOUT_URL": promotional_url,
+                "EDUZZ_CHECKOUT_OFFER_VERIFIED": "1",
+                "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": "1",
+                "EDUZZ_REACTIVATION_CHECKOUT_URL": invalid_url,
+                "EDUZZ_REACTIVATION_OFFER_VERIFIED": "1",
+            }):
+                page = read_choice()
+                self.assertNotIn(invalid_url, page)
+                self.assertNotIn(promotional_url, page)
+                self.assertIn("oferta propria verificada", page)
+
+        with patch.dict(os.environ, {
+            "EDUZZ_CHECKOUT_URL": promotional_url,
+            "EDUZZ_CHECKOUT_OFFER_VERIFIED": "1",
+            "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": "1",
+            "EDUZZ_REACTIVATION_CHECKOUT_URL": standard_url,
+            "EDUZZ_REACTIVATION_OFFER_VERIFIED": "1",
+        }):
+            page = read_choice()
+            self.assertIn(f'href="{standard_url}"', page)
+            self.assertNotIn(promotional_url, page)
+            self.assertIn("Sim, quero renovar sua assinatura na Eduzz", page)
+            self.assertNotIn("7 dias de teste", page)
+            with urlopen(Request(f"{self.base_url}/", headers={"Cookie": cookie}), timeout=5) as response:
+                self.assertIn("Usar uploads offline", response.read().decode())
+
+    def test_new_offline_customer_sees_trial_only_with_both_offer_proofs(self):
+        email = "checkout-free-103@example.com"
+        self.assertTrue(db.save_self_signup_token(email, "Cliente Gratuito", "signup-103", "127.0.0.1"))
+        self.assertTrue(db.redeem_self_signup_token("signup-103", auth.hash_password("SenhaSegura123!")))
+        user = db.get_user_by_email(email)
+        token = auth.new_session_token()
+        db.create_session(user["id"], token, "127.0.0.1", "tests")
+        cookie = f"{auth.SESSION_COOKIE}={token}"
+        env = {"EDUZZ_CHECKOUT_URL": "https://sun.eduzz.com/verified-offer-103", "EDUZZ_CHECKOUT_OFFER_VERIFIED": "1"}
+        with patch.dict(os.environ, {**env, "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": ""}):
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(f"{self.base_url}/online", headers={"Cookie": cookie}), timeout=5)
+            page = denied.exception.read().decode()
+            self.assertIn("Sim, quero assinar na Eduzz", page)
+            self.assertNotIn("7 dias de teste", page)
+            denied.exception.close()
+        with patch.dict(os.environ, {**env, "EDUZZ_SEVEN_DAY_TRIAL_VERIFIED": "1"}):
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(f"{self.base_url}/online", headers={"Cookie": cookie}), timeout=5)
+            self.assertIn("7 dias de teste gratis", denied.exception.read().decode())
+            denied.exception.close()
+
+    def test_canceled_eduzz_customer_keeps_existing_session_and_offline_login(self):
+        email = "canceled-offline-102@example.com"
+        user_id, old_cookie = self._login_cookie(email)
+        db.set_user_status(user_id, "suspended")
+        with urlopen(Request(f"{self.base_url}/", headers={"Cookie": old_cookie}), timeout=5) as response:
+            self.assertTrue("Modo offline" in response.read().decode())
+        with self.assertRaises(HTTPError) as blocked:
+            urlopen(Request(f"{self.base_url}/api/promotions", headers={"Cookie": old_cookie}), timeout=5)
+        self.assertEqual(blocked.exception.code, 403)
+        blocked.exception.close()
+        with self.assertRaises(HTTPError) as choice:
+            urlopen(Request(f"{self.base_url}/online", headers={"Cookie": old_cookie}), timeout=5)
+        self.assertEqual(choice.exception.code, 403)
+        self.assertIn("renovar", choice.exception.read().decode().lower())
+        choice.exception.close()
+        request = Request(
+            f"{self.base_url}/login",
+            data=urlencode({"email": email, "password": "123456"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST",
+        )
+        with self.assertRaises(HTTPError) as logged_in:
+            self._no_redirect_opener().open(request, timeout=5)
+        self.assertEqual(logged_in.exception.code, 302)
+        logged_in.exception.close()
+
+    def test_active_eduzz_customer_keeps_online_options_and_manual_suspension_stays_blocked(self):
+        active_id, active_cookie = self._login_cookie("active-offline-102@example.com")
+        with urlopen(Request(f"{self.base_url}/", headers={"Cookie": active_cookie}), timeout=5) as response:
+            self.assertTrue("Abrir online beta" in response.read().decode())
+        with urlopen(Request(f"{self.base_url}/contas", headers={"Cookie": active_cookie}), timeout=5) as response:
+            self.assertEqual(response.status, 200)
+        with urlopen(Request(f"{self.base_url}/online", headers={"Cookie": active_cookie}), timeout=5) as response:
+            online_page = response.read().decode()
+        self.assertIn("Modo online beta", online_page)
+        self.assertNotIn("Modo online requer assinatura ativa", online_page)
+        self.assertEqual(db.get_user_by_id(active_id)["status"], "active")
+
+        manual_id = db.upsert_manual_user(
+            email="manual-suspended-102@example.com", name="Cortesia Suspensa",
+            plan="cortesia", status="suspended", expires_at=None,
+        )
+        db.set_password(manual_id, auth.hash_password("SenhaSegura123!"))
+        request = Request(
+            f"{self.base_url}/login",
+            data=urlencode({"email": "manual-suspended-102@example.com", "password": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST",
+        )
+        with self.assertRaises(HTTPError) as blocked:
+            self._no_redirect_opener().open(request, timeout=5)
+        self.assertEqual(blocked.exception.code, 403)
+        blocked.exception.close()
+
+    def test_admin_suspension_blocks_eduzz_offline_even_after_billing_callback(self):
+        email = "admin-blocked-102@example.com"
+        user_id, cookie = self._login_cookie(email)
+        admin_request = Request(
+            f"{self.base_url}/admin/users/{user_id}/set_status",
+            data=urlencode({"status": "suspended"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": self._admin_cookie()},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as suspended:
+            self._no_redirect_opener().open(admin_request, timeout=5)
+        self.assertEqual(suspended.exception.code, 302)
+        suspended.exception.close()
+        db.upsert_user_from_webhook(
+            email=email, name="Cliente Bloqueado", buyer_id=db.get_user_by_id(user_id)["eduzz_buyer_id"],
+            contract_id=db.get_user_by_id(user_id)["eduzz_contract_id"], plan="ADS ML", status="active", expires_at=None,
+        )
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(Request(
+                f"{self.base_url}/login",
+                data=urlencode({"email": email, "password": "123456"}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie},
+                method="POST",
+            ), timeout=5)
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
+        self.assertFalse(auth.user_can_use_offline(db.get_user_by_id(user_id)))
+        db.set_user_access_window(user_id, status="active", expires_at=None)
+        self.assertTrue(auth.user_can_use_offline(db.get_user_by_id(user_id)))
+        for admin_status in ("expired", "refunded"):
+            with self.subTest(admin_status=admin_status):
+                request = Request(
+                    f"{self.base_url}/admin/users/{user_id}/set_status",
+                    data=urlencode({"status": admin_status}).encode(),
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": self._admin_cookie()},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as changed:
+                    self._no_redirect_opener().open(request, timeout=5)
+                self.assertEqual(changed.exception.code, 302)
+                changed.exception.close()
+                self.assertFalse(auth.user_can_use_offline(db.get_user_by_id(user_id)))
+                db.set_user_access_window(user_id, status="active", expires_at=None)
+
+    def test_expired_eduzz_customer_generates_offline_with_linked_account_without_online_cache(self):
+        email = "expired-upload-102@example.com"
+        user_id = db.upsert_user_from_webhook(
+            email=email, name="Cliente Offline", buyer_id="buyer-upload-102",
+            contract_id="contract-upload-102", plan="ADS ML", status="expired", expires_at=None,
+        )
+        db.set_password(user_id, auth.hash_password("SenhaSegura123!"))
+        db.upsert_user_ml_link(user_id, client_id="existing-link-102", nickname="Loja Original", slot_number=1)
+        other_id = db.upsert_user_from_webhook(
+            email="other-upload-102@example.com", name="Outro Cliente", buyer_id="buyer-other-102",
+            contract_id="contract-other-102", plan="ADS ML", status="active", expires_at=None,
+        )
+        db.upsert_user_ml_link(other_id, client_id="other-link-102", nickname="Loja de Outro Cliente", slot_number=1)
+        login = Request(
+            f"{self.base_url}/login",
+            data=urlencode({"email": email, "password": "SenhaSegura123!"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST",
+        )
+        with self.assertRaises(HTTPError) as logged_in:
+            self._no_redirect_opener().open(login, timeout=5)
+        self.assertEqual(logged_in.exception.code, 302)
+        cookie = logged_in.exception.headers.get("Set-Cookie", "").split(";", 1)[0]
+        logged_in.exception.close()
+
+        sales = self._minimal_xlsx("Vendas BR", [
+            (6, {1: "SKU", 2: "# de anúncio", 3: "Data de venda", 4: "Unidades", 5: "Receita por produtos (BRL)", 6: "Título do anúncio", 7: "Preço unitário de venda do anúncio (BRL)"}),
+            (7, {1: "SKU-102", 2: "MLB102", 3: "1 de dezembro de 2026 09:00 hs.", 4: "1", 5: "100", 6: "Produto offline", 7: "100"}),
+        ])
+        ads = self._minimal_xlsx("Relatório Anúncios patrocinados", [
+            (2, {3: "Campanha", 4: "Título do anúncio patrocinado", 5: "Código do anúncio", 6: "Status", 7: "Impressões", 8: "Cliques", 12: "Receita", 13: "Investimento", 18: "Vendas por publicidade", 19: "Receita por vendas diretas", 20: "Receita por vendas indiretas"}),
+            (3, {1: "01-nov-2026", 2: "01-dez-2026", 3: "Campanha offline", 4: "Produto offline", 5: "MLB102", 6: "Ativo", 7: "1000", 8: "20", 12: "50", 13: "10", 18: "1", 19: "50", 20: "0"}),
+        ])
+        boundary = b"expired-eduzz-upload-102"
+        body = b""
+        for field, filename, content in (("sales", "vendas.xlsx", sales), ("ads", "ads.xlsx", ads)):
+            body += b"--" + boundary + b"\r\n"
+            body += f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'.encode()
+            body += b"Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+            body += content + b"\r\n"
+        body += b"--" + boundary + b"--\r\n"
+        request = Request(
+            f"{self.base_url}/gerar", data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary.decode()}", "Cookie": cookie},
+            method="POST",
+        )
+        with urlopen(request, timeout=10) as response:
+            output = response.read().decode()
+        self.assertTrue("Produto offline" in output, "offline report omitted product")
+        self.assertFalse('"onlineBeta"' in output, "online cache leaked into offline report")
+        self.assertNotIn("Loja de Outro Cliente", output)
+        self.assertNotIn("other-link-102", output)
+
+    def test_expired_eduzz_customer_can_request_password_reset_for_offline_access(self):
+        email = "expired-reset-102@example.com"
+        user_id = db.upsert_user_from_webhook(
+            email=email, name="Cliente Vencido", buyer_id="buyer-reset-102",
+            contract_id="contract-reset-102", plan="ADS ML", status="expired", expires_at=None,
+        )
+        db.set_password(user_id, auth.hash_password("SenhaAntiga123!"))
+        sent = []
+        with patch.object(app, "_send_password_reset_email", side_effect=lambda address, token: sent.append(address) or True):
+            request = Request(
+                f"{self.base_url}/cadastrar",
+                data=urlencode({"email": email}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST",
+            )
+            with urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        self.assertEqual(sent, [email])
 
 
 if __name__ == "__main__":

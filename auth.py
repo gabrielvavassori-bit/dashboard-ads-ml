@@ -60,12 +60,26 @@ def user_is_active(user_row) -> bool:
     """Aceita acesso apenas se status=active e nao expirou."""
     if not user_row:
         return False
+    if user_row["admin_access_blocked"]:
+        return False
     if user_row["status"] != "active":
         return False
     expires_at = user_row["expires_at"]
     if expires_at and time.time() > expires_at:
         return False
     return True
+
+
+def user_can_use_offline(user_row) -> bool:
+    """A assinatura Eduzz vencida não revoga a ferramenta offline gratuita."""
+    if user_is_active(user_row):
+        return True
+    return bool(
+        user_row
+        and not user_row["admin_access_blocked"]
+        and user_row["access_origin"] in ("eduzz", "manual_promoted_eduzz")
+        and user_row["status"] in ("expired", "suspended", "refunded")
+    )
 
 
 def make_set_cookie(token: str) -> str:
