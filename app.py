@@ -2038,7 +2038,7 @@ def _online_only_path(path: str) -> bool:
         path == "/online" or path.startswith("/online/")
         or path == "/contas" or path.startswith("/contas/")
         or path == "/ml-link" or path.startswith("/ml-link/")
-        or path in ("/inteligencia-vendas", "/inteligencia-vendas/", "/teste", "/teste/", "/beta/authorize")
+        or path in ("/inteligencia-vendas", "/inteligencia-vendas/", "/teste", "/teste/", "/beta/authorize", "/agent-ml/authorize", "/agent-ml/accounts")
         or path.startswith("/api/inteligencia/")
         or path.startswith("/api/promotions")
         or path in ("/api/finance-profile", "/api/governance/summary")
@@ -3565,6 +3565,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/beta/authorize":
                 self._beta_authorize(url)
                 return
+            if path == "/agent-ml/authorize":
+                self._agent_ml_authorize(url)
+                return
+            if path == "/agent-ml/accounts":
+                self._agent_ml_accounts()
+                return
             if path == "/beta/callback":
                 self._beta_callback(url)
                 return
@@ -4646,6 +4652,70 @@ class Handler(BaseHTTPRequestHandler):
             linked_name,
             beta_config.shared_bridge_ready(),
             bool(link),
+        ))
+
+    def _agent_ml_accounts(self):
+        user, _ = _current_user(self)
+        if not user:
+            _redirect(self, "/login?" + urlencode({"return_to": "/agent-ml/accounts"}))
+            return
+        if _offline_only_user(user):
+            _send_html(self, templates.render_error_page("Acesso online indisponivel para esta conta."), 403)
+            return
+        if not os.environ.get("AGENTE_ML_OPERATOR_SSO_SECRET", "").strip():
+            _send_html(self, templates.render_error_page("Ponte do Agente ML indisponivel."), 503)
+            return
+        entries = []
+        for link in db.list_active_ml_links_for_user(user["id"]):
+            client_id = str(link["client_id"] or "").strip()
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", client_id):
+                continue
+            label = str(link["nickname"] or client_id) if "nickname" in link.keys() else client_id
+            href = "/agent-ml/authorize?" + urlencode({"client": client_id, "view": "clientes"})
+            entries.append(f'<li><a href="{_html.escape(href, quote=True)}">{_html.escape(label)}</a></li>')
+        listing = "<ul>" + "".join(entries) + "</ul>" if entries else "<p>Nenhuma conta ativa vinculada.</p>"
+        _send_html(self, (
+            "<!doctype html><html lang=\"pt-BR\"><meta charset=\"utf-8\">"
+            "<title>Contas do Agente ML</title><h1>Escolha a conta</h1>" + listing + "</html>"
+        ))
+
+    def _agent_ml_authorize(self, url):
+        secret = os.environ.get("AGENTE_ML_OPERATOR_SSO_SECRET", "").strip()
+        if not secret or not AGENTE_ML_BASE_URL.startswith("https://"):
+            _send_html(self, templates.render_error_page("Ponte do Agente ML indisponivel."), 503)
+            return
+        params = parse_qs(url.query or "", keep_blank_values=True)
+        client_values = params.get("client", [])
+        view_values = params.get("view", ["serp-dashboard"])
+        client_id = client_values[0].strip() if len(client_values) == 1 else ""
+        view = view_values[0].strip() if len(view_values) == 1 else ""
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", client_id) or view not in {"serp-dashboard", "client-updates", "relatorio", "reconectar-conta", "clientes"}:
+            _send_html(self, templates.render_error_page("Cliente ou destino invalido."), 400)
+            return
+        user, _ = _current_user(self)
+        if not user:
+            login_return = "/agent-ml/authorize?" + urlencode({"client": client_id, "view": view})
+            _redirect(self, "/login?" + urlencode({"return_to": login_return}))
+            return
+        if _offline_only_user(user):
+            _send_html(self, templates.render_error_page("Acesso online indisponivel para esta conta."), 403)
+            return
+        link = next((account for account in db.list_active_ml_links_for_user(user["id"])
+                     if str(account["client_id"] or "").strip() == client_id), None)
+        if link is None:
+            _send_html(self, templates.render_error_page("Conta nao vinculada ao operador."), 403)
+            return
+        callback = f"{AGENTE_ML_BASE_URL}/operator/callback"
+        assertion = beta_bridge.create_assertion(secret, user, link, callback)
+        destination = "/" + view + "?" + urlencode({"client": client_id})
+        _send_html(self, (
+            "<!doctype html><html lang=\"pt-BR\"><meta charset=\"utf-8\">"
+            "<title>Abrindo Agente ML</title>"
+            f"<form id=\"handoff\" method=\"post\" action=\"{_html.escape(callback, quote=True)}\">"
+            f"<input type=\"hidden\" name=\"assertion\" value=\"{_html.escape(assertion, quote=True)}\">"
+            f"<input type=\"hidden\" name=\"next\" value=\"{_html.escape(destination, quote=True)}\">"
+            "<button type=\"submit\">Abrir Agente ML</button></form>"
+            "<script>document.getElementById('handoff').submit()</script></html>"
         ))
 
     def _beta_authorize(self, url):
