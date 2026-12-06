@@ -42,6 +42,8 @@ services:
         sync: false
       - key: ADMIN_PASSWORD
         sync: false           # IMPORTANTE: defina aqui na primeira vez e depois remova
+      - key: AGENTE_ML_OPERATOR_SSO_SECRET
+        sync: false
       - key: DEFAULT_ACCESS_DAYS
         value: "32"
       - key: MAX_UPLOAD_MB
