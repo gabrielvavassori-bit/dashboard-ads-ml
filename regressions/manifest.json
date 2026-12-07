@@ -2,6 +2,17 @@
   "schema_version": "1.0.0",
   "canonical_catalog": "https://github.com/gabrielvavassori-bit/marketplace-governance/blob/master/knowledge/regression_catalog.json",
   "regressions": [
+    {
+      "id": "REGRESSION-093",
+      "title": "Recibo financeiro isolado por regra e revalidacao auditada",
+      "severity": "CRITICA",
+      "components": ["dash_ads_snapshot_integrity", "online_financial_gate"],
+      "domains": ["cache_integrity", "financial_reporting"],
+      "tags": ["rule_hash", "legacy_receipt", "account_isolation", "fail_closed"],
+      "file_globs": ["app.py", "test_online_periods.py", "regressions/manifest.json"],
+      "invariant": "A leitura financeira compara o hash da regra financeira v2 exata, nao o arquivo inteiro. Um recibo legado exige igualdade do hash completo original; recibo v2 alterado, ausente ou malformado permanece bloqueado. Nao se troca conta, periodo nem cobertura por semelhanca.",
+      "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_online_periods"], "blocking": true}]
+    },
 {
   "id": "REGRESSION-008",
   "title": "Pendencias identificadas e graficos isolados por conta e periodo",

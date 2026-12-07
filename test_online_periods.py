@@ -43,6 +43,7 @@ def complete_integrity_contract(client: str, advertiser_id: str, date_from: str,
                 "source_file": "shared_rules.json",
                 "consulted_files": ["knowledge/shared_rules.json"],
                 "loaded_at": "2026-09-14T12:00:00-03:00",
+                "bundle_sha256": "a" * 64,
             },
             "requested_period": {"date_from": date_from, "date_to": date_to, "days": 1},
             "identity": {
@@ -102,6 +103,7 @@ def active_snapshot_completeness_rule() -> dict:
             "status": "D",
             "implementation_status": "NAO_IMPLEMENTADO",
             "source_file": "shared_rules.json",
+            "bundle_sha256": "a" * 64,
         },
         "source_file": "shared_rules.json",
         "loaded_at": "2026-09-14T12:00:00-03:00",
@@ -925,6 +927,47 @@ console.log(JSON.stringify({
                 payload, "conta-ativa", "adv-1", date_from, date_to
             )
 
+        self.assertFalse(integrity["ready"])
+        self.assertIn("recibo da regra central não foi comprovado", integrity["message"])
+
+    def test_online_integrity_uses_financial_rule_hash_not_unrelated_bundle_hash(self):
+        date_from, date_to = "2026-08-11", "2026-08-17"
+        payload = {
+            **complete_integrity_contract("conta-ativa", "adv-1", date_from, date_to),
+            "ok": True,
+            "latest": {"date_from": date_from, "date_to": date_to, "sales": {"complete": True}},
+            "ads": {"date_from": date_from, "date_to": date_to, "items": []},
+            "sales": {"date_from": date_from, "date_to": date_to, "items": {}},
+        }
+        governance = payload["integrity_contract"]["governance"]
+        governance.update({"receipt_version": 2, "rule_sha256": "a" * 64, "bundle_sha256": "old"})
+        central = active_snapshot_completeness_rule()
+        central["rule"].update({"rule_sha256": "a" * 64, "bundle_sha256": "new"})
+        with patch.object(app, "_load_snapshot_completeness_governance_rule", return_value=central):
+            integrity = app._online_cache_integrity_state(
+                payload, "conta-ativa", "adv-1", date_from, date_to
+            )
+
+        self.assertTrue(integrity["ready"], integrity["message"])
+
+    def test_online_integrity_blocks_changed_financial_rule_hash(self):
+        date_from, date_to = "2026-08-11", "2026-08-17"
+        payload = {
+            **complete_integrity_contract("conta-ativa", "adv-1", date_from, date_to),
+            "ok": True,
+            "latest": {"date_from": date_from, "date_to": date_to, "sales": {"complete": True}},
+            "ads": {"date_from": date_from, "date_to": date_to, "items": []},
+            "sales": {"date_from": date_from, "date_to": date_to, "items": {}},
+        }
+        payload["integrity_contract"]["governance"].update({
+            "receipt_version": 2, "rule_sha256": "a" * 64,
+        })
+        central = active_snapshot_completeness_rule()
+        central["rule"]["rule_sha256"] = "b" * 64
+        with patch.object(app, "_load_snapshot_completeness_governance_rule", return_value=central):
+            integrity = app._online_cache_integrity_state(
+                payload, "conta-ativa", "adv-1", date_from, date_to
+            )
         self.assertFalse(integrity["ready"])
         self.assertIn("recibo da regra central não foi comprovado", integrity["message"])
 

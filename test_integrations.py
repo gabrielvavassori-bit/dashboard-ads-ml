@@ -198,6 +198,7 @@ def complete_online_integrity_contract(client: str, advertiser_id: str, date_fro
                 "source_file": "shared_rules.json",
                 "consulted_files": ["knowledge/shared_rules.json"],
                 "loaded_at": "2026-09-14T12:00:00-03:00",
+                "bundle_sha256": "a" * 64,
             },
             "requested_period": {"date_from": date_from, "date_to": date_to, "days": 1},
             "identity": {
@@ -228,6 +229,7 @@ def active_online_governance_rule() -> dict:
             "status": "D",
             "implementation_status": "NAO_IMPLEMENTADO",
             "source_file": "shared_rules.json",
+            "bundle_sha256": "a" * 64,
         },
         "source_file": "shared_rules.json",
         "loaded_at": "2026-09-14T12:00:00-03:00",
