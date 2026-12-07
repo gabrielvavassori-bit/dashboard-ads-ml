@@ -569,6 +569,10 @@ def _load_snapshot_completeness_governance_rule() -> dict:
                         "status": rule.get("status"),
                         "implementation_status": rule.get("implementation_status"),
                         "source_file": "shared_rules.json",
+                        "rule_sha256": hashlib.sha256(json.dumps(
+                            rule, ensure_ascii=False, sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")).hexdigest(),
                         "bundle_sha256": str(bundle.get("bundle_sha256") or "").strip(),
                     },
                     "source_file": "shared_rules.json",
@@ -2334,6 +2338,25 @@ def _online_cache_integrity_state(
     if "errors" not in contract or not _online_cache_zero(contract.get("errors")):
         reasons.append("contrato reportou erro de integridade")
     governance = contract.get("governance") if isinstance(contract.get("governance"), dict) else {}
+    receipt_version = governance.get("receipt_version")
+    if receipt_version == 2:
+        receipt_hash = str(governance.get("rule_sha256") or "").strip()
+        current_hash = str(central_rule.get("rule_sha256") or "").strip()
+        governance_hash_matches = bool(
+            re.fullmatch(r"[0-9a-f]{64}", receipt_hash)
+            and re.fullmatch(r"[0-9a-f]{64}", current_hash)
+            and secrets.compare_digest(receipt_hash, current_hash)
+        )
+    elif receipt_version is None:
+        # Legacy receipts remain strict until an explicit audited revalidation.
+        receipt_hash = str(governance.get("bundle_sha256") or "").strip()
+        current_hash = str(central_rule.get("bundle_sha256") or "").strip()
+        governance_hash_matches = bool(
+            receipt_hash and current_hash
+            and secrets.compare_digest(receipt_hash, current_hash)
+        )
+    else:
+        governance_hash_matches = False
     if (
         governance.get("rule_id") != central_rule.get("id")
         or governance.get("classification") != central_rule.get("classification")
@@ -2346,12 +2369,7 @@ def _online_cache_integrity_state(
         or not _governance_receipt_mentions_source_file(
             governance.get("consulted_files"), str(central_rule.get("source_file") or "")
         )
-        or (
-            str(governance.get("bundle_sha256") or "").strip()
-            and str(central_rule.get("bundle_sha256") or "").strip()
-            and str(governance.get("bundle_sha256") or "").strip()
-            != str(central_rule.get("bundle_sha256") or "").strip()
-        )
+        or not governance_hash_matches
         or not str(governance.get("loaded_at") or "").strip()
     ):
         reasons.append("recibo da regra central não foi comprovado")
