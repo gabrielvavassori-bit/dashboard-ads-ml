@@ -3,7 +3,7 @@
   "canonical_catalog": "https://github.com/gabrielvavassori-bit/marketplace-governance/blob/master/knowledge/regression_catalog.json",
   "regressions": [
     {
-      "id": "REGRESSION-093",
+      "id": "REGRESSION-096",
       "title": "Recibo financeiro isolado por regra e revalidacao auditada",
       "severity": "CRITICA",
       "components": ["dash_ads_snapshot_integrity", "online_financial_gate"],
