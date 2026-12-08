@@ -1278,9 +1278,10 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
         )
         account_daily_series.append(account_daily)
     if certified_selection:
-        # Account finance comes only from the sealed generation; independent
-        # visits are attached later with their own exact-period receipts.
-        account_daily_series = latest_payload["account_daily_series"]
+        # Preserve independent visits without replacing any frozen finance.
+        account_daily_series = [{**row, **({"visits": account_daily_by_date[row["date"]]["visits"]}
+            if not daily_visits_error and row["date"] in account_daily_by_date else {})}
+            for row in latest_payload["account_daily_series"]]
     ads_codes = {
         _normalize_mlb_code(raw.get("item_id") or raw.get("id"))
         for raw in ads_rows

@@ -43,6 +43,7 @@ jobs:
           test_integrations.HTTPRouteTests.test_online_item_detail_uses_the_same_preserved_publication
           test_integrations.HTTPRouteTests.test_online_rejects_a_comparison_half_from_another_publication
           test_integrations.HTTPRouteTests.test_certified_comparison_keeps_returns_dependent_on_its_own_exact_receipts
+          test_integrations.HTTPRouteTests.test_certified_finance_does_not_discard_independently_verified_visits
       - name: REGRESSION-090 Eduzz offline access and admin block
         env:
           RODAR_SCHEDULER: "0"

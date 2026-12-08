@@ -13,7 +13,7 @@ from test_online_periods import complete_integrity_contract
 
 
 @contextmanager
-def certified_agent(*, returns_available=False):
+def certified_agent(*, returns_available=False, visits_available=False):
     client = "cliente-continuity"
     seen = []
     selection = {
@@ -56,6 +56,14 @@ def certified_agent(*, returns_available=False):
                 "date_from": part["date_from"], "date_to": part["date_to"],
                 "amount": 10 if role == "primary" else 5, "returned_orders_count": 1,
                 "returns_count": 1, "source": "mercado_livre_claims_returns_v2",
+            }
+        if visits_available:
+            responses[("/internal/dash-ads/visits-daily", part["date_from"], part["date_to"])] = {
+                "ok": True, "read_only": True, "client_id": client,
+                "date_from": part["date_from"], "date_to": part["date_to"],
+                "coverage_by_item": {"MLB1": {"complete": True}},
+                "rows": [{"item_id": "MLB1", "snapshot_date": row["date"], "visits_total": 2 if role == "primary" else 1}
+                         for row in payload["account_daily_series"]],
             }
         for kind in ("sales", "ads"):
             rows = []

@@ -2089,6 +2089,19 @@ class HTTPRouteTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"reloads": 1, "pending": 0})
 
+    def test_certified_finance_does_not_discard_independently_verified_visits(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-visits@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent(visits_available=True):
+            with urlopen(Request(f"{self.base_url}/online?confirmed=1&period=30d", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            payload = json.JSONDecoder().raw_decode(body.split("const DATA = ", 1)[1])[0]
+            self.assertEqual(payload["periodSummary"]["visits"], 60)
+            self.assertEqual(sum(row["visits"] for row in payload["accountDailySeries"]), 60)
+            self.assertEqual(payload["kpis"]["revenue"], 300)
+
     def test_certified_comparison_keeps_returns_dependent_on_its_own_exact_receipts(self):
         from comparison_http_fixture import certified_agent
         user_id, cookie = self._login_cookie("sealed-returns@example.com")
