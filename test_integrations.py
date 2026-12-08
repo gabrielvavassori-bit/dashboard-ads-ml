@@ -2134,6 +2134,17 @@ class HTTPRouteTests(unittest.TestCase):
             self.assertEqual(config["previous"][str(second)]["revenue"], 150)
             chart = json.loads(re.search(r'id="consolidated-daily">(.*?)</script>', body, re.S).group(1))
             self.assertEqual(sum(row["revenue"] for row in chart), 600)
+            script = re.search(r'id="comparison-request">.*?</script><script>(.*?)</script>', body, re.S).group(1)
+            probe = "const vm=require('node:vm');let fetches=0;const revenue={dataset:{metric:'revenue'},textContent:'N/D'},returns={dataset:{metric:'returnsAmount'},textContent:'N/D'};"
+            probe += "const sandbox={document:{getElementById:()=>({textContent:" + json.dumps(json.dumps(config)) + "}),querySelectorAll:()=>[revenue,returns]},"
+            probe += "URLSearchParams,AbortController,setTimeout,clearTimeout,fetch:async()=>{fetches++;throw Error('Unexpected live comparison read')}};"
+            probe += "vm.runInNewContext(" + json.dumps(script) + ",sandbox);setImmediate(()=>console.log(JSON.stringify({revenue:revenue.textContent,returns:returns.textContent,fetches})));"
+            result = subprocess.run(["node"], input=probe, text=True, encoding="utf-8", capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            visible = json.loads(result.stdout)
+            self.assertIn("100%", visible["revenue"])
+            self.assertEqual(visible["returns"], "N/D")
+            self.assertEqual(visible["fetches"], 0)
             self.assertFalse(any(path.endswith(("/operational-cache", "/sales-daily", "/ads-daily")) for path, _ in agent.seen))
 
     def test_consolidated_detail_remains_on_its_account_publication_after_the_account_advances(self):

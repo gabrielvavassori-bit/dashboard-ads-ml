@@ -1,4 +1,4 @@
-# #231 — consulta de prontidão, primeira fatia do consumidor
+# #231 — consumo de períodos certificados no Dash Ads
 
 ## Página consolidada — valores e interação pinados
 
@@ -8,7 +8,9 @@ O detalhe por anúncio envia o publication_id específico da conta e a duração
 
 TDD HTTP/Node: página600 de receita/60 de investimento com anteriores150+150; detalhe300 mantido após avanço; uma conta pronta não recarrega, ambas prontas recarregam; metade divergente409 sem valores e custom sem consulta histórica. RED→GREEN nos três fluxos novos; controle negativo e módulo consolidado:34 testes OK,6.582s. Compilação sem erro. Uma colisão local de nome na renderização foi detectada pelos testes e corrigida antes desta entrega. Guard, suíte completa e revisão ainda pendentes. Não houve deploy ou chamada ML real e #231/#210 continuam abertas.
 
-Base fixa `099acd2` de origin/main. O produtor está em agente-ml PR236; esta fatia **não** conclui a tela ou a continuidade diária.
+## Histórico das etapas anteriores
+
+Os registros abaixo descrevem estados intermediários; a seção de página consolidada acima é o estado local mais recente. Base fixa `099acd2` de origin/main. Produtor em agente-ml PR236. Nenhuma etapa local, isoladamente, conclui a validação real da continuidade diária.
 
 ## Seleção conjunta de metadados do consolidado
 
