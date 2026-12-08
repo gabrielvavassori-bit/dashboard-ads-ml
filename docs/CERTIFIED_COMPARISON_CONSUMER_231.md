@@ -12,6 +12,8 @@ TDD HTTP/Node: página600 de receita/60 de investimento com anteriores150+150; d
 
 Resultado local da integração9ccc8a0 e prova adicional65c1912: **434 testes OK,68.777s**, guard amplo final app.py/consolidado/REGRESSION-104 **exit0**, compilação sem erro. Standards0/Spec0 na implementação; a prova adicional executa o JS real da comparação e obtém100% sem fetch financeiro, preservando devoluçõesN/D. Revisão complementar desse teste em andamento. Produtorfd87631 teve CI aprovado(run48111821848/job147638614984). Rollback desta fatia da página:6cc58af, sem alterar SQL, OAuth, assinaturas ou arquivos do produtor. Publicação em produção e prova de todas as contas continuam pendentes; não encerrar #231/#210 nem promover classeE.
 
+Revisão complementar concluída:Standards0/Spec0 em9ccc8a0..aee5a23. CIaee5a23 aprovado(run48115248757 e48115236004). Governança centraldea995d fecha omissão de metadado `tests` com novo teste do catálogo(RED5omissões→GREEN2testes), sem alterar comandos financeiros ou promover runtime. A próxima implementação independente é#232 prévia de retenção aprovada; publicação e prova real#233 continuam pendentes.
+
 Os registros abaixo descrevem estados intermediários; a seção de página consolidada acima é o estado local mais recente. Base fixa `099acd2` de origin/main. Produtor em agente-ml PR236. Nenhuma etapa local, isoladamente, conclui a validação real da continuidade diária.
 
 ## Seleção conjunta de metadados do consolidado
