@@ -1818,7 +1818,7 @@ def _previous_period_compact(client, advertiser_id, selected):
     return copy.deepcopy(compact)
 
 
-def _certified_comparison_selection(client: str, period: dict) -> tuple[dict, int]:
+def _certified_comparison_selection(client: str, period: dict, *, before: str | None = None) -> tuple[dict, int]:
     """Metadata only, scoped to the authenticated account and rolling request."""
     failure = {"ok": False, "read_only": True, "client_id": client,
                "served": None, "served_certified": False, "requested_ready": False,
@@ -1830,13 +1830,17 @@ def _certified_comparison_selection(client: str, period: dict) -> tuple[dict, in
         "primary": {"date_from": period["dateFrom"], "date_to": period["dateTo"]},
         "comparison": {"date_from": period["comparePeriod"]["dateFrom"], "date_to": period["comparePeriod"]["dateTo"]},
     }
-    source = _fetch_dash_ads_json("/internal/dash-ads/certified-comparison", {"client_id": client, "days": days})
+    params = {"client_id": client, "days": days}
+    if before is not None:
+        params["before"] = before
+    source = _fetch_dash_ads_json("/internal/dash-ads/certified-comparison", params)
     if (source.get("client_id") != client or source.get("read_only") is not True
             or source.get("financial_values_included") is not False or source.get("requested") != requested
             or not isinstance(source.get("state"), str)
             or not isinstance(source.get("served_certified"), bool)
             or not isinstance(source.get("requested_ready"), bool)
-            or source.get("state") not in {"ready", "processing", "late", "failure"}):
+            or source.get("state") not in ({"ready", "processing", "late", "failure", "held"}
+                                          if before is not None else {"ready", "processing", "late", "failure"})):
         return {**failure, "error": "comparison_selection_invalid"}, 502
     result = {**failure, "requested": requested, "state": source["state"],
               "warning": str(source.get("warning") or "")[:300]}
@@ -1859,7 +1863,8 @@ def _certified_comparison_selection(client: str, period: dict) -> tuple[dict, in
                 raise ValueError("invalid_period")
             clean[role] = {key: part[key] for key in ("date_from", "date_to", "generation")}
         if (date.fromisoformat(clean["comparison"]["date_to"]) + timedelta(days=1) != date.fromisoformat(clean["primary"]["date_from"])
-                or clean["primary"]["date_to"] > requested["primary"]["date_to"]):
+                or clean["primary"]["date_to"] > requested["primary"]["date_to"]
+                or (before is not None and clean["primary"]["date_to"] > before)):
             raise ValueError("invalid_adjacent_pair")
         ready = clean["primary"]["date_to"] == requested["primary"]["date_to"]
         if source.get("ok") is not True or source.get("requested_ready") is not ready or (source["state"] == "ready") != ready:
@@ -1871,6 +1876,42 @@ def _certified_comparison_selection(client: str, period: dict) -> tuple[dict, in
 
 class CertifiedComparisonUnavailable(ValueError):
     """A pinned pair failed validation before the page could be delivered."""
+
+
+def _consolidated_comparison_selection(links, period):
+    """Intersect certified histories using bounded, metadata-only floor reads."""
+    failure = {"ok": False, "read_only": True, "financial_values_included": False,
+               "served_certified": False, "requested_ready": False, "served": None,
+               "state": "failure", "accounts": {}}
+    selections = {}
+    for link in links:
+        selection, _status = _certified_comparison_selection(str(link["client_id"]).strip(), period)
+        if not selection.get("served_certified"):
+            return {**failure, "error": "common_certified_pair_unavailable"}, 202
+        selections[str(link["id"])] = selection
+    if not selections:
+        return {**failure, "error": "account_required"}, 400
+    update_states = {s["state"] for s in selections.values()}
+    clients = {str(link["id"]): str(link["client_id"]).strip() for link in links}
+    # Every successful floor request strictly decreases an account's end date.
+    # Exhaustion is explicit; it must never select a mixed or truncated result.
+    for _attempt in range(64):
+        cutoff = min(s["served"]["primary"]["date_to"] for s in selections.values())
+        ahead = next((key for key, s in selections.items() if s["served"]["primary"]["date_to"] > cutoff), None)
+        if ahead is None:
+            selected = next(iter(selections.values()))
+            ready = all(s["requested_ready"] for s in selections.values())
+            state = "ready" if ready else next(s for s in ("failure", "late", "processing") if s in update_states)
+            served = {role: {key: selected["served"][role][key] for key in ("date_from", "date_to")}
+                      for role in ("primary", "comparison")}
+            return {**failure, "ok": True, "served_certified": True, "requested_ready": ready,
+                    "state": state, "requested": selected["requested"], "served": served,
+                    "accounts": selections}, 200
+        selection, _status = _certified_comparison_selection(clients[ahead], period, before=cutoff)
+        if not selection.get("served_certified"):
+            return {**failure, "error": "common_certified_pair_unavailable"}, 202
+        selections[ahead] = selection
+    return {**failure, "error": "comparison_history_search_budget_exhausted"}, 503
 
 
 def _certified_item_daily(client, codes, start, end, publication, days):
@@ -3652,6 +3693,33 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/healthz":
                 _send_json(self, {"ok": True, "revision": os.environ.get("RENDER_GIT_COMMIT", "")[:12]})
+                return
+            if path == "/online/consolidado/comparison-readiness":
+                user, _token = _current_user(self)
+                if not user:
+                    _send_json(self, {"ok": False, "error": "unauthorized"}, 401, private=True)
+                    return
+                if beta_config.BETA_MODE and not _beta_access_allowed(user):
+                    _send_json(self, {"ok": False, "error": "forbidden"}, 403, private=True)
+                    return
+                query = parse_qs(url.query or "", keep_blank_values=True)
+                links = {int(link["id"]): link for link in db.list_active_ml_links_for_user(user["id"])}
+                try:
+                    if set(query) - {"period", "account_id"} or len(query.get("period", [])) > 1:
+                        raise ValueError("invalid_scope")
+                    selected_ids = {int(value) for value in query.get("account_id", [])} if "account_id" in query else set(links)
+                    if not selected_ids or not selected_ids.issubset(links):
+                        _send_json(self, {"ok": False, "error": "forbidden"}, 403, private=True)
+                        return
+                except ValueError:
+                    _send_json(self, {"ok": False, "error": "invalid_comparison_scope"}, 400, private=True)
+                    return
+                period = _resolve_online_period(mode=query.get("period", ["30d"])[0], compare="previous")
+                if period.get("error") or period.get("mode") not in {"7d", "15d", "30d"}:
+                    _send_json(self, {"ok": False, "error": "rolling_comparison_required"}, 400, private=True)
+                    return
+                payload, status = _consolidated_comparison_selection([links[key] for key in sorted(selected_ids)], period)
+                _send_json(self, payload, status, private=True)
                 return
             if path == "/online/comparison-readiness":
                 user, token = _current_user(self)

@@ -2044,6 +2044,71 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertTrue(message.startswith(app.ONLINE_CACHE_INTEGRITY_PREFIX))
         self.assertIn("vendas não estão completas", message)
 
+    def test_consolidated_readiness_selects_a_common_historical_cutoff_without_loading_values(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("common-cutoff@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        first = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", slot_number=1)
+        second = db.upsert_user_ml_link(user_id, client_id="cliente-ahead", slot_number=2)
+        with certified_agent() as agent:
+            old_ahead = deepcopy(agent.selection)
+            old_ahead["client_id"] = "cliente-ahead"
+            old_ahead["served"]["publication_id"] = "2" * 24
+            old_ahead["state"] = "held"
+            current_ahead = deepcopy(old_ahead)
+            current_ahead.update(requested_ready=True, state="ready")
+            current_ahead["served"]["publication_id"] = "3" * 24
+            for role in ("primary", "comparison"):
+                current_ahead["served"][role].update(current_ahead["requested"][role])
+            agent.selections[("cliente-ahead", "")] = current_ahead
+            agent.selections[("cliente-ahead", "2026-12-06")] = old_ahead
+            query = urlencode({"period": "30d", "account_id": [first, second]}, doseq=True)
+            with urlopen(Request(f"{self.base_url}/online/consolidado/comparison-readiness?{query}",
+                                 headers={"Cookie": cookie}), timeout=10) as response:
+                payload = json.loads(response.read())
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertTrue(payload["served_certified"])
+            self.assertEqual(payload["served"]["primary"]["date_to"], "2026-12-06")
+            self.assertEqual(payload["requested"]["primary"]["date_to"], "2026-12-07")
+            self.assertEqual(payload["accounts"][str(second)]["served"]["publication_id"], "2" * 24)
+            self.assertFalse(payload["requested_ready"])
+            self.assertFalse(payload["financial_values_included"])
+            self.assertTrue(all(path == "/internal/dash-ads/certified-comparison" for path, _ in agent.seen))
+
+    def test_consolidated_readiness_does_not_substitute_an_ahead_pair_or_a_foreign_account(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("common-cutoff-invalid@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        first = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", slot_number=1)
+        second = db.upsert_user_ml_link(user_id, client_id="cliente-ahead", slot_number=2)
+        other, _ = self._login_cookie("common-cutoff-foreign@example.com")
+        foreign = db.upsert_user_ml_link(other, client_id="cliente-foreign", slot_number=1)
+        with certified_agent() as agent:
+            ahead = deepcopy(agent.selection)
+            ahead.update(client_id="cliente-ahead", state="ready", requested_ready=True)
+            for role in ("primary", "comparison"):
+                ahead["served"][role].update(ahead["requested"][role])
+            agent.selections[("cliente-ahead", "")] = ahead
+            # A broken provider ignores 'before': it must not enter the total.
+            agent.selections[("cliente-ahead", "2026-12-06")] = ahead
+            query = urlencode({"period": "30d", "account_id": [first, second]}, doseq=True)
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(f"{self.base_url}/online/consolidado/comparison-readiness?account_id={foreign}",
+                                headers={"Cookie": cookie}), timeout=10)
+            self.assertEqual(denied.exception.code, 403)
+            denied.exception.close()
+            self.assertEqual(agent.seen, [])
+            with urlopen(Request(f"{self.base_url}/online/consolidado/comparison-readiness?{query}",
+                                 headers={"Cookie": cookie}), timeout=10) as response:
+                payload = json.loads(response.read())
+                self.assertEqual(response.status, 202)
+            self.assertFalse(payload["served_certified"])
+            self.assertIsNone(payload["served"])
+            self.assertEqual(payload["accounts"], {})
+            self.assertFalse(payload["financial_values_included"])
+
     def test_online_holds_certified_kpis_and_chart_instead_of_reading_current_sql(self):
         from comparison_http_fixture import certified_agent
         user_id, cookie = self._login_cookie("sealed-page@example.com")

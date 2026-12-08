@@ -27,6 +27,7 @@ def certified_agent(*, returns_available=False, visits_available=False):
         "warning": "Dados de 07/12 em processamento. Exibindo dados certificados até 06/12.",
     }
     responses = {}
+    selections = {(client, ""): selection}
     for role, revenue, investment in (("primary", 300, 30), ("comparison", 150, 15)):
         part = selection["served"][role]
         identity = dict(client_id=client, date_from=part["date_from"], date_to=part["date_to"],
@@ -92,7 +93,9 @@ def certified_agent(*, returns_available=False, visits_available=False):
             seen.append((url.path, parse_qs(url.query)))
             query = parse_qs(url.query)
             scoped = (url.path, query.get("date_from", [""])[0], query.get("date_to", [""])[0])
-            payload = selection if url.path == "/internal/dash-ads/certified-comparison" else responses.get(scoped, responses.get(url.path, {"ok": False}))
+            payload = (selections.get((query.get("client_id", [""])[0], query.get("before", [""])[0]), {"ok": False})
+                       if url.path == "/internal/dash-ads/certified-comparison"
+                       else responses.get(scoped, responses.get(url.path, {"ok": False})))
             raw = json.dumps(payload).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -114,7 +117,7 @@ def certified_agent(*, returns_available=False, visits_available=False):
     worker.start()
     try:
         with patch.object(app, "AGENTE_ML_BASE_URL", f"http://127.0.0.1:{server.server_port}"), patch.object(app, "datetime", Clock):
-            yield SimpleNamespace(client=client, selection=selection, responses=responses, seen=seen)
+            yield SimpleNamespace(client=client, selection=selection, selections=selections, responses=responses, seen=seen)
     finally:
         server.shutdown()
         server.server_close()

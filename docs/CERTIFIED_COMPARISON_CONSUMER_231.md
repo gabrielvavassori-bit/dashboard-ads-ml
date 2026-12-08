@@ -2,6 +2,12 @@
 
 Base fixa `099acd2` de origin/main. O produtor está em agente-ml PR236; esta fatia **não** conclui a tela ou a continuidade diária.
 
+## Seleção conjunta de metadados do consolidado
+
+GET `/online/consolidado/comparison-readiness` aceita somente período móvel e os IDs de vínculos ativos do usuário autenticado. Primeiro lê as seleções atuais; depois usa consultas históricas `before` para encontrar uma data de encerramento comum, sempre decrescente, em até64 passos. Ausência, conta alheia, resposta posterior ao limite ou esgotamento do orçamento nunca produz resultado misturado. Não lê valores nem aciona coleta/gravação. Datas solicitadas permanecem distintas das servidas e cada conta conserva seu publication_id.
+
+O estado agregado usa as seleções **atuais** das contas: o estado `held` de uma consulta histórica intencional não é diagnóstico de atraso da conta. Teste HTTP: RED404→GREEN200 para duas contas com avanço fora de ordem; controle negativo comprova403 antes da consulta upstream e202 sem publicação quando o upstream ignora o limite histórico. Três casos direcionados OK,3.592s. Guard, suíte ampla e revisão desse delta ainda pendentes. A página consolidada ainda não usa essa seleção para valores, comparações, detalhes e avanço automático; não declarar #231 concluída ou ativar hold independente por conta.
+
 GET `/online/comparison-readiness?period=7d|15d|30d` exige sessão e direito de acesso online existentes. A conta vem exclusivamente do vínculo selecionado na sessão; aliases de cliente, datas customizadas e parâmetros duplicados são recusados. O bridge usa a autenticação central existente para um GET de metadados do agente. Não inicia coleta nem grava dados.
 
 A resposta limpa distingue solicitado/servido, duração, adjacência, datas ISO canônicas, geração e publication_id. Rejeita conta diferente, futuro, flags de prontidão incompatíveis e declaração de valores financeiros incluídos. A resposta privada válida tem `Cache-Control: no-store` e `Vary: Cookie`.
