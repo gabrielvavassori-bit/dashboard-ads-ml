@@ -2124,7 +2124,14 @@ class HTTPRouteTests(unittest.TestCase):
                            {"items": [{"path": "../../external-private", "classification": "protected", "size_bytes": 1}]},
                            {"proposed_count": 1, "proposed_logical_bytes": 1,
                             "items": [{"path": "dash-ads-cache/.sales_by_item.json.999.1.tmp", "classification": "candidate",
-                                       "size_bytes": 1, "selected_for_proposal": True, "sha256": "b" * 64}]}):
+                                       "size_bytes": 1, "selected_for_proposal": True, "sha256": "b" * 64}]},
+                           *({"proposed_count": 1, "proposed_logical_bytes": 1,
+                              "items": [{"path": "dash-ads-cache/.sales_by_item.json.999.1.tmp", "classification": "candidate",
+                                         "size_bytes": 1, "selected_for_proposal": True, "sha256": "b" * 64,
+                                         "source_path": "dash-ads-cache/sales_by_item.json", "reason": "stale_atomic_duplicate", **bad}]}
+                             for bad in ({"path": None}, {"path": "agente.db", "reason": "canonical_sql"},
+                                         {"source_path": "foreign-client/private-secret.json"},
+                                         {"path": "dash-ads-cache/unique.json"}, {"reason": "unknown"}))):
                 agent.responses["/internal/dash-ads/retention-preview"] = {**deepcopy(valid), **change}
                 with self.assertRaises(HTTPError) as rejected:
                     urlopen(Request(f"{self.base_url}/admin/retention-preview?account_id={account}",

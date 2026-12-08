@@ -11,7 +11,10 @@ def _path(value):
     if value is None:
         return "Indisponível"
     if (not isinstance(value, str) or not value or len(value) > 2048 or "\\" in value or ":" in value
-            or "\x00" in value or PurePosixPath(value).is_absolute() or ".." in PurePosixPath(value).parts):
+            or "\x00" in value or PurePosixPath(value).is_absolute() or ".." in PurePosixPath(value).parts
+            or value != PurePosixPath(value).as_posix()
+            or not (value in {"agente.db", "agente.db-wal", "agente.db-shm", "dash-ads-cache"}
+                    or value.startswith("dash-ads-cache/"))):
         raise ValueError("invalid_preview_path")
     return escape(value)
 
@@ -44,8 +47,17 @@ def render(label, client, payload):
         if item["classification"] == "candidate":
             checksum = item.get("sha256")
             if (size is None or not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum)
-                    or not isinstance(item.get("source_path"), str)):
+                    or not isinstance(item.get("source_path"), str) or not isinstance(item.get("path"), str)
+                    or item.get("reason") != "stale_atomic_duplicate"):
                 raise ValueError("invalid_preview_evidence")
+            target, source = PurePosixPath(item["path"]), PurePosixPath(item["source_path"])
+            if (source.name not in {"ads_latest.json", "sales_by_item.json", "campaigns_latest.json", "latest.json", "status.json"}
+                    or target.parent != source.parent
+                    or not (source.parent == PurePosixPath("dash-ads-cache")
+                            or (source.parent.parent == PurePosixPath("dash-ads-cache/periods")
+                                and re.fullmatch(r"\d{4}-\d{2}-\d{2}__\d{4}-\d{2}-\d{2}", source.parent.name)))
+                    or not re.fullmatch(r"\." + re.escape(source.name) + r"\.\d+\.\d+\.tmp", target.name)):
+                raise ValueError("candidate_outside_owned_temporary_scope")
             evidence = '<br><small>Fonte preservada: {}<br>SHA256: {}</small>'.format(_path(item.get("source_path")), checksum)
         if selected:
             selected_count += 1
