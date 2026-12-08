@@ -2109,6 +2109,66 @@ class HTTPRouteTests(unittest.TestCase):
             self.assertEqual(payload["accounts"], {})
             self.assertFalse(payload["financial_values_included"])
 
+    def test_admin_retention_view_refuses_another_account_or_a_mutating_or_inconsistent_response(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent
+        user_id, _ = self._login_cookie("retention-invalid@example.com")
+        account = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            valid = {"ok": True, "read_only": True, "deletion_enabled": False, "client_id": agent.client,
+                     "policy_id": "dash-ads-preserve-evidence-preview-v1", "proposal_id": "a" * 64,
+                     "scan_complete": True, "content_checks_complete": True, "proposed_count": 0,
+                     "proposed_logical_bytes": 0, "items": []}
+            cookie = self._admin_cookie()
+            for change in ({"client_id": "foreign"}, {"deletion_enabled": True}, {"proposed_count": 1},
+                           {"items": [{"path": "../../external-private", "classification": "protected", "size_bytes": 1}]},
+                           {"proposed_count": 1, "proposed_logical_bytes": 1,
+                            "items": [{"path": "dash-ads-cache/.sales_by_item.json.999.1.tmp", "classification": "candidate",
+                                       "size_bytes": 1, "selected_for_proposal": True, "sha256": "b" * 64}]}):
+                agent.responses["/internal/dash-ads/retention-preview"] = {**deepcopy(valid), **change}
+                with self.assertRaises(HTTPError) as rejected:
+                    urlopen(Request(f"{self.base_url}/admin/retention-preview?account_id={account}",
+                                    headers={"Cookie": cookie}), timeout=10)
+                self.assertEqual(rejected.exception.code, 503)
+                body = rejected.exception.read().decode()
+                rejected.exception.close()
+                self.assertNotIn("external-private", body)
+                self.assertNotIn("<table>", body)
+
+    def test_admin_can_inspect_retention_proposal_without_enabling_deletion_or_leaking_source_fields(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("retention-view@example.com")
+        account = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            agent.responses["/internal/dash-ads/retention-preview"] = {
+                "ok": True, "read_only": True, "deletion_enabled": False, "client_id": agent.client,
+                "policy_id": "dash-ads-preserve-evidence-preview-v1", "proposal_id": "a" * 64,
+                "scan_complete": False, "content_checks_complete": True,
+                "proposed_count": 1, "proposed_logical_bytes": 10,
+                "access_token": "must-not-be-rendered",
+                "items": [
+                    {"path": "dash-ads-cache/.sales_by_item.json.999.1.tmp", "size_bytes": 10,
+                     "classification": "candidate", "reason": "stale_atomic_duplicate", "selected_for_proposal": True,
+                     "source_path": "dash-ads-cache/sales_by_item.json", "sha256": "b" * 64},
+                    {"path": "agente.db", "size_bytes": 2048, "classification": "protected", "reason": "canonical_sql"},
+                ],
+            }
+            path = f"{self.base_url}/admin/retention-preview?account_id={account}"
+            with self.assertRaises(HTTPError) as denied:
+                self._no_redirect_opener().open(Request(path, headers={"Cookie": cookie}), timeout=10)
+            self.assertEqual(denied.exception.code, 302)
+            denied.exception.close()
+            self.assertEqual(agent.seen, [])
+            with urlopen(Request(path, headers={"Cookie": self._admin_cookie()}), timeout=10) as response:
+                body = response.read().decode()
+            self.assertIn("Prévia de retenção", body)
+            self.assertIn("Nenhum arquivo foi excluído", body)
+            self.assertIn("Inventário parcial", body)
+            self.assertIn("agente.db", body)
+            self.assertIn("10 bytes", body)
+            self.assertNotIn("must-not-be-rendered", body)
+            self.assertEqual(agent.seen, [("/internal/dash-ads/retention-preview", {"client_id": [agent.client]})])
+
     def test_consolidated_page_keeps_accounts_and_previous_summary_on_the_common_certified_cutoff(self):
         from copy import deepcopy
         from comparison_http_fixture import certified_agent, add_certified_account

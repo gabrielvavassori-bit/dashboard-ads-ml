@@ -3897,6 +3897,33 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 _send_json(self, {"ok": True, **eduzz_api.connection_status()})
                 return
+            if path == "/admin/retention-preview":
+                admin, _token = _current_admin(self)
+                if not admin:
+                    _redirect(self, "/admin/login")
+                    return
+                query = parse_qs(url.query or "", keep_blank_values=True)
+                try:
+                    if set(query) != {"account_id"} or len(query["account_id"]) != 1:
+                        raise ValueError("invalid_scope")
+                    account_id = int(query["account_id"][0])
+                except (ValueError, KeyError):
+                    _send_html(self, templates.render_error_page("Selecione uma conta vinculada válida."), 400)
+                    return
+                link = next((item for item in db.list_active_ml_accounts_for_admin() if item["id"] == account_id), None)
+                if not link:
+                    _send_html(self, templates.render_error_page("Conta vinculada indisponível."), 404)
+                    return
+                client = str(link["client_id"] or "").strip()
+                payload = _fetch_dash_ads_json("/internal/dash-ads/retention-preview", {"client_id": client})
+                try:
+                    import retention_preview_ui
+                    page = retention_preview_ui.render(link["official_store"] or link["nickname"] or client, client, payload)
+                except (ValueError, TypeError, KeyError):
+                    _send_html(self, templates.render_error_page("Prévia indisponível ou sem comprovação. Nenhum arquivo foi excluído."), 503)
+                    return
+                _send_html(self, page)
+                return
             if path == "/oauth/eduzz/callback":
                 self._eduzz_oauth_callback(url)
                 return
