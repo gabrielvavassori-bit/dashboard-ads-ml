@@ -9,9 +9,9 @@
       "components": ["dash_ads_certified_comparison", "dash_ads_snapshot_integrity"],
       "domains": ["cache_integrity", "financial_reporting", "daily_continuity"],
       "tags": ["rollover", "account_isolation", "read_only", "no_false_zero"],
-      "file_globs": ["app.py", "test_integrations.py", "regressions/manifest.json", ".github/workflows/critical-regressions.yml"],
-      "invariant": "A consulta de prontidao usa apenas a conta da sessao autenticada e metadados de duas janelas adjacentes e iguais da mesma publicacao. Nao coleta, escreve nem retorna valores financeiros. A protecao inicial de metadados nao comprova integracao da tela, corte comum do consolidado ou avanco em producao.",
-      "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_integrations.HTTPRouteTests.test_comparison_readiness_uses_the_session_account_and_reports_the_held_pair"], "blocking": true}]
+      "file_globs": ["app.py", "gerar_dashboard_ads_ml.py", "certified_comparison_ui.py", "comparison_http_fixture.py", "test_integrations.py", "regressions/manifest.json", ".github/workflows/critical-regressions.yml"],
+      "invariant": "A consulta de prontidao usa apenas a conta da sessao autenticada. O painel individual pode preservar duas janelas adjacentes e iguais da mesma publicacao, com valores, resumo, grafico e detalhes financeiros da geracao selada; nucleo financeiro nao consulta SQL corrente. A comparacao anterior e compacta. Falha de uma metade bloqueia a entrega. Devolucoes exigem recibos independentes. Observador da tela consulta somente metadados e recarrega apenas apos dupla posterior certificada, sem coleta. Consolidado com corte comum e prova em producao ainda pendentes.",
+      "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_integrations.HTTPRouteTests.test_comparison_readiness_uses_the_session_account_and_reports_the_held_pair", "test_integrations.HTTPRouteTests.test_online_holds_certified_kpis_and_chart_instead_of_reading_current_sql", "test_integrations.HTTPRouteTests.test_online_item_detail_uses_the_same_preserved_publication", "test_integrations.HTTPRouteTests.test_online_rejects_a_comparison_half_from_another_publication", "test_integrations.HTTPRouteTests.test_certified_comparison_keeps_returns_dependent_on_its_own_exact_receipts"], "blocking": true}]
     },
     {
       "id": "REGRESSION-096",

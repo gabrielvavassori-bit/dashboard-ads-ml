@@ -1685,6 +1685,7 @@ def _compact_dashboard_transport(data):
 
 
 def render_dashboard(data):
+    from certified_comparison_ui import CERTIFIED_COMPARISON_WATCH_JS
     payload = json.dumps(_compact_dashboard_transport(data), ensure_ascii=False)
     logo_uri = logo_data_uri()
     client_name = data.get("kpis", {}).get("clientName") or ""
@@ -1695,6 +1696,9 @@ def render_dashboard(data):
     <section class="demo-mode-notice" role="status"><strong>MODO DEMO ATIVO</strong><span>Dados comerciais anonimizados somente nesta visualização.</span><a href="/admin">Voltar ao Admin para desativar</a></section>
     """ if demo_mode.get("enabled") else ""
     online_notice = html.escape(str(online_mode.get("notice") or ""))
+    certified = (data.get("meta") or {}).get("certifiedComparison") or {}
+    certified_notice = (f'<section class="online-notice" data-certification-status role="status">'
+                        f'{html.escape(str(certified.get("warning") or "Dados certificados completos."))}</section>') if certified else ""
     offline_import = ((data.get("meta") or {}).get("offlineImport") or {})
     offline_period = ((data.get("meta") or {}).get("period") or {})
     offline_notice = ""
@@ -2312,6 +2316,7 @@ def render_dashboard(data):
       <button class="page-tab" data-view="finance" type="button">Custos e impostos</button>
     </nav>
     {f'<section class="online-notice">{online_notice}</section>' if online_notice else ''}
+    {certified_notice}
     {f'<section class="online-notice" role="status">{offline_notice}</section>' if offline_notice else ''}
     {online_period_filter}
     <section class="kpis" id="kpis"></section>
@@ -4032,8 +4037,14 @@ def render_dashboard(data):
       // Todos os pedaços ou nenhum: soma parcial de um grupo grande nunca é exibida.
       return Promise.all(chunks.map(chunk => {{
         const query = new URLSearchParams({{codes:chunk.join(','), date_from:String(period.dateFrom || period.date_from || ''), date_to:String(period.dateTo || period.date_to || ''), partial}});
+        const certified = DATA.meta?.certifiedComparison;
+        if (certified?.served_certified) {{
+          query.set('publication_id', certified.served.publication_id);
+          query.set('days', String(Math.round((Date.parse(period.dateTo) - Date.parse(period.dateFrom)) / 86400000) + 1));
+        }}
         return fetch(`/online/item-daily?${{query}}`, {{credentials:'same-origin', headers:{{Accept:'application/json'}}}})
           .then(response => response.ok ? response.json() : {{ok:false}})
+          .then(payload => certified?.served_certified && payload.comparison_publication_id !== certified.served.publication_id ? {{ok:false}} : payload)
           .catch(() => ({{ok:false}}));
       }})).then(payloads => {{
           item._dailyLoading = false;
@@ -6523,6 +6534,7 @@ def render_dashboard(data):
       if (savedButton) savedButton.click();
     }} catch (error) {{}}
   </script>
+<script data-certified-comparison-watch>{CERTIFIED_COMPARISON_WATCH_JS}</script>
 </body>
 </html>"""
 

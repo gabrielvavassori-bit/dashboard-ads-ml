@@ -379,7 +379,8 @@ _DASH_ADS_LARGE_RESPONSE_PATHS = ("/order-financials", "/visits-daily", "/sales-
 
 
 def _dash_ads_max_response_bytes(path: str) -> int:
-    return 64_000_000 if path.endswith(_DASH_ADS_LARGE_RESPONSE_PATHS) else 8_000_000
+    return 64_000_000 if (path.endswith(_DASH_ADS_LARGE_RESPONSE_PATHS)
+                         or path.startswith("/internal/dash-ads/certified-comparison/")) else 8_000_000
 
 
 def _fetch_dash_ads_json(path: str, params: dict | None = None) -> dict:
@@ -1080,7 +1081,7 @@ def _item_daily_payload(client: str, codes: list[str], date_from: str, date_to: 
     return response
 
 
-def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from: str = "", date_to: str = "", requested_period: dict | None = None) -> tuple[dict | None, str]:
+def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from: str = "", date_to: str = "", requested_period: dict | None = None, *, prefer_certified: bool = False) -> tuple[dict | None, str]:
     """Converte apenas o cache autenticado do agente em dados para o Dash ADS."""
     requested_at = datetime.now().astimezone().isoformat(timespec="seconds")
     requested_from = date_from or (requested_period or {}).get("dateFrom") or ""
@@ -1088,12 +1089,25 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
     # Só um recibo completo, exato e vinculado à conta pode chegar ao cálculo.
     # A rotina de coleta/reparo é acionada pela helper sem reutilizar cache
     # parcial ou uma janela antiga como fallback.
-    latest_payload, cache_error = _dash_ads_fetch_operational_latest(
-        client,
-        advertiser_id,
-        requested_from,
-        requested_to,
-    )
+    certified_selection = None
+    latest_payload = None
+    cache_error = ""
+    if prefer_certified and (requested_period or {}).get("mode") in {"7d", "15d", "30d"} and requested_period.get("compareMode") == "previous":
+        selection, _status = _certified_comparison_selection(client, requested_period)
+        if selection.get("served_certified"):
+            latest_payload, cache_error = _certified_comparison_snapshot(client, advertiser_id, selection, "primary")
+            if latest_payload is None:
+                return None, ONLINE_CACHE_INTEGRITY_PREFIX + cache_error
+            certified_selection = selection
+            requested_from = selection["served"]["primary"]["date_from"]
+            requested_to = selection["served"]["primary"]["date_to"]
+            requested_period = {**requested_period, "dateFrom": requested_from, "dateTo": requested_to,
+                                "comparePeriod": {"dateFrom": selection["served"]["comparison"]["date_from"],
+                                                  "dateTo": selection["served"]["comparison"]["date_to"]}}
+    if latest_payload is None:
+        latest_payload, cache_error = _dash_ads_fetch_operational_latest(
+            client, advertiser_id, requested_from, requested_to,
+        )
     if not latest_payload:
         return None, cache_error
 
@@ -1152,7 +1166,7 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
             "Dados financeiros não foram exibidos. A receita atribuída por Ads supera o faturamento bruto "
             "do cache completo; a janela precisa ser reparada na origem. Estado da reparação: blocked."
         )
-    daily_sales_result = (latest_payload.get("daily_sales", []), {}, "partial_operational_cache") if daily_partial else _sales_intelligence_fetch_daily_sales(
+    daily_sales_result = ([], {}, "") if certified_selection else (latest_payload.get("daily_sales", []), {}, "partial_operational_cache") if daily_partial else _sales_intelligence_fetch_daily_sales(
         client,
         latest_date_from,
         latest_date_to,
@@ -1165,7 +1179,7 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
     # Listing visits are independent facts; incomplete Ads cannot suppress them.
     daily_visits_rows, daily_visits_coverage_by_item, daily_visits_error = _sales_intelligence_fetch_daily_visits(
         client, latest_date_from, latest_date_to)
-    daily_ads_rows, daily_ads_coverage_days, daily_ads_error = (latest_payload.get("daily_ads", []), {}, "partial_operational_cache") if daily_partial else _sales_intelligence_fetch_daily_ads(
+    daily_ads_rows, daily_ads_coverage_days, daily_ads_error = ([], {}, "") if certified_selection else (latest_payload.get("daily_ads", []), {}, "partial_operational_cache") if daily_partial else _sales_intelligence_fetch_daily_ads(
         client,
         latest_date_from,
         latest_date_to,
@@ -1190,7 +1204,7 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
         )
         if issue
     ]
-    if daily_coverage_issues and not daily_partial:
+    if daily_coverage_issues and not daily_partial and not certified_selection:
         return None, (
             f"{ONLINE_CACHE_INTEGRITY_PREFIX}Período solicitado: {requested_from or 'sem data'} a {requested_to or 'sem data'}. "
             f"Dados financeiros não foram exibidos. {'; '.join(daily_coverage_issues)}. "
@@ -1263,6 +1277,10 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
             else 0.0
         )
         account_daily_series.append(account_daily)
+    if certified_selection:
+        # Account finance comes only from the sealed generation; independent
+        # visits are attached later with their own exact-period receipts.
+        account_daily_series = latest_payload["account_daily_series"]
     ads_codes = {
         _normalize_mlb_code(raw.get("item_id") or raw.get("id"))
         for raw in ads_rows
@@ -1620,7 +1638,7 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
         "requestedAt": requested_at,
         "snapshotAt": snapshot_at,
         "snapshotAgeSeconds": snapshot_age_seconds,
-        "snapshotSource": "agente-ml / online-cache-latest",
+        "snapshotSource": "agente-ml / certified-comparison" if certified_selection else "agente-ml / online-cache-latest",
         "snapshotCadence": "diario as 00:20 (America/Sao_Paulo) + atualizacao sob demanda",
     }
     cache_status = "completo" if complete else "parcial"
@@ -1685,18 +1703,19 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
             "salesNoAds": len([item for item in items if item["units"] > 0 and item["investment"] == 0]),
         },
         "meta": {
+            **({"certifiedComparison": certified_selection} if certified_selection else {}),
             "period": {"dateFrom": latest_date_from, "dateTo": latest_date_to},
-            "revenueSource": "agente-ml / online-cache-latest / pedidos brutos",
+            "revenueSource": "agente-ml / certified-comparison / pedidos brutos" if certified_selection else "agente-ml / online-cache-latest / pedidos brutos",
             "onlineMode": {"enabled": True, "notice": notice, "complete": complete, "updatedAt": snapshot_at, "onlinePeriod": requested_period or {}, "periodMatch": period_match, "snapshot": snapshot_meta},
             "adsDeduplication": ads_deduplication,
             "returns": returns_meta,
             "dailySales": {
-                "source": "agente-ml / sales-daily",
+                "source": "agente-ml / certified-comparison / sales" if certified_selection else "agente-ml / sales-daily",
                 "available": not bool(daily_sales_error),
                 "error": daily_sales_error,
             },
             "dailyAds": {
-                "source": "agente-ml / ads-daily",
+                "source": "agente-ml / certified-comparison / ads" if certified_selection else "agente-ml / ads-daily",
                 "available": not bool(daily_ads_error),
                 "error": daily_ads_error,
             },
@@ -1849,12 +1868,150 @@ def _certified_comparison_selection(client: str, period: dict) -> tuple[dict, in
         return {**failure, "requested": requested, "error": "comparison_selection_invalid"}, 502
 
 
+class CertifiedComparisonUnavailable(ValueError):
+    """A pinned pair failed validation before the page could be delivered."""
+
+
+def _certified_item_daily(client, codes, start, end, publication, days):
+    """Bounded item detail from the same frozen publication, never live SQL."""
+    invalid = {"ok": False, "error": "certified_item_daily_invalid"}
+    if (not re.fullmatch(r"[0-9a-f]{24}", publication) or not 1 <= days <= 90
+            or (date.fromisoformat(end) - date.fromisoformat(start)).days + 1 != days):
+        return invalid, 400
+    expected_dates = {(date.fromisoformat(start) + timedelta(days=n)).isoformat() for n in range(days)}
+    collected = {}
+    fields = {"sales": ("orders_count", "units_total", "revenue_total"),
+              "ads": ("cost", "total_amount", "direct_amount", "indirect_amount", "prints", "clicks", "units_quantity")}
+    try:
+        for kind in ("sales", "ads"):
+            source = _fetch_dash_ads_json(f"/internal/dash-ads/certified-comparison/{publication}/primary/daily/{kind}",
+                                          {"client_id": client, "days": days, "item_ids": ",".join(codes)})
+            if (source.get("ok") is not True or source.get("read_only") is not True or source.get("client_id") != client
+                    or source.get("date_from") != start or source.get("date_to") != end
+                    or source.get("comparison_publication_id") != publication or source.get("comparison_role") != "primary"):
+                return invalid, 409
+            rows = source["rows"]
+            not_applicable = source["not_applicable_item_ids"]
+            if (not isinstance(rows, list) or len(rows) > len(codes) * days or not isinstance(not_applicable, list)
+                    or not all(isinstance(code, str) for code in not_applicable)
+                    or not set(not_applicable) <= set(codes) or (kind == "sales" and not_applicable)):
+                return invalid, 409
+            seen = set()
+            for row in rows:
+                key = (row["item_id"], row["snapshot_date"])
+                if (key in seen or key[0] not in codes or key[0] in not_applicable or key[1] not in expected_dates
+                        or row.get("verification") not in ("observed", "explicit_zero")):
+                    return invalid, 409
+                seen.add(key)
+                for field in fields[kind]:
+                    value = row[field]
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                        return invalid, 409
+            if seen != {(code, day) for code in codes if code not in not_applicable for day in expected_dates}:
+                return invalid, 409
+            # Zero here follows explicit non-membership in the proven complete
+            # Ads universe, never an absent/404 metric response.
+            collected[kind] = rows + [{"item_id": code, "snapshot_date": day,
+                                       **dict.fromkeys(fields[kind], 0.0)}
+                                      for code in not_applicable for day in sorted(expected_dates)]
+        visits, coverage, error = _sales_intelligence_fetch_daily_visits(client, start, end, ",".join(codes))
+        _, series = _daily_series_by_item(collected["sales"], collected["ads"], visits, False)
+        return {"ok": True, "comparison_publication_id": publication, "comparison_role": "primary",
+                "series": {code: series.get(code, []) for code in codes},
+                "coverage": {"sales": dict.fromkeys(sorted(expected_dates), True),
+                             "ads": dict.fromkeys(sorted(expected_dates), True),
+                             "visits": {code: {**receipt, "available": not bool(error)}
+                                        for code, receipt in coverage.items() if isinstance(receipt, dict)}}}, 200
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return invalid, 409
+
+
+def _certified_comparison_snapshot(client, advertiser_id, selection, role):
+    """Read a pinned half and positively validate its financial daily series."""
+    served = selection["served"]
+    publication = served["publication_id"]
+    days = (date.fromisoformat(served[role]["date_to"]) - date.fromisoformat(served[role]["date_from"])).days + 1
+    payload = _fetch_dash_ads_json(f"/internal/dash-ads/certified-comparison/{publication}/{role}",
+                                   {"client_id": client, "days": days})
+    start, end = served[role]["date_from"], served[role]["date_to"]
+    invalid = "A publicação certificada não comprovou conta, período, geração e série diária."
+    try:
+        if (payload.get("ok") is not True or payload.get("read_only") is not True
+                or payload.get("client_id") != client or payload.get("comparison_publication_id") != publication
+                or payload.get("financial_daily_generation") != publication or payload.get("comparison_role") != role):
+            return None, invalid
+        sections = ["latest", "ads", "sales", "status"]
+        if payload.get("campaign_financial_available") is True:
+            sections.append("campaigns")
+        elif payload.get("campaign_financial_available") is not False or payload.get("campaigns") != {}:
+            return None, invalid
+        for section in sections:
+            source = payload[section]
+            if (source.get("client_id") != client or source.get("date_from") != start or source.get("date_to") != end
+                    or source.get("cache_generation") != served[role]["generation"]):
+                return None, invalid
+        if not _online_cache_integrity_state(payload, client, advertiser_id, start, end)["ready"]:
+            return None, invalid
+        rows = payload["account_daily_series"]
+        expected_dates = [(date.fromisoformat(start) + timedelta(days=n)).isoformat() for n in range(days)]
+        if not isinstance(rows, list) or [row["date"] for row in rows] != expected_dates:
+            return None, invalid
+        for row in rows:
+            if row.get("partial") is not False or row.get("salesPresent") is not True or row.get("adsPresent") is not True:
+                return None, invalid
+            for field in ("orders", "units", "revenue", "investment", "adsRevenue"):
+                value = row[field]
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    return None, invalid
+        # Totals must match the canonical aggregates, not a newer SQL view.
+        ads, _ = _deduplicate_online_ads_rows(payload["ads"]["items"])
+        sales = payload["sales"]["items"]
+        totals = {"revenue": sum(float(row["revenue_total"]) for row in sales.values()),
+                  "units": sum(float(row["units_total"]) for row in sales.values()),
+                  "orders": sum(float(row["orders_count"]) for row in sales.values()),
+                  "investment": sum(float(row["cost"]) for row in ads),
+                  "adsRevenue": sum(float(row["total_amount"]) for row in ads)}
+        if any(not math.isfinite(total) or abs(total - sum(row[field] for row in rows)) > 0.000001
+               for field, total in totals.items()):
+            return None, invalid
+        return payload, ""
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return None, invalid
+
+
+def _certified_period_compact(snapshot):
+    """Previous half summary without constructing product/group dashboards."""
+    rows, _ = _deduplicate_online_ads_rows(snapshot["ads"]["items"])
+    sales = snapshot["sales"]["items"]
+    revenue = sum(_number(row.get("revenue_total")) for row in sales.values())
+    units = sum(_number(row.get("units_total")) for row in sales.values())
+    investment = sum(_number(row.get("cost")) for row in rows)
+    ads_revenue = sum(_number(row.get("total_amount")) for row in rows)
+    ads_direct = sum(_number(row.get("direct_amount")) for row in rows)
+    no_sales = [row for row in rows if _number(row.get("cost")) > 0 and _number(row.get("total_amount")) <= 0]
+    return {"meta": {"period": {"dateFrom": snapshot["latest"]["date_from"], "dateTo": snapshot["latest"]["date_to"]}},
+            "kpis": {"revenue": revenue, "units": units, "investment": investment, "adsRevenue": ads_revenue,
+                     "organicRevenue": max(0, revenue - ads_direct), "tacosBaseRevenue": revenue,
+                     "tacos": investment / revenue if revenue else None,
+                     "roas": ads_revenue / investment if investment else None,
+                     "adsNoSales": len(no_sales), "investmentNoAdsSales": sum(_number(row.get("cost")) for row in no_sales),
+                     "returnsAvailable": False},
+            "items": [{"orders": sum(_number(row.get("orders_count")) for row in sales.values())}],
+            "accountDailySeries": snapshot["account_daily_series"]}
+
+
 def _attach_account_period_comparison(data, client, advertiser_id, period):
     from period_comparison import summary, compare
     current_period = data.get('meta', {}).get('period', {})
     if current_period.get('dateFrom') and current_period.get('dateTo'):
         _attach_official_account_metrics(data, client, current_period['dateFrom'], current_period['dateTo'])
     data['periodSummary'] = summary(data)
+    certified = data.get('meta', {}).get('certifiedComparison')
+    if certified:
+        period = {**period, 'dateFrom': certified['served']['primary']['date_from'],
+                  'dateTo': certified['served']['primary']['date_to'],
+                  'comparePeriod': {'dateFrom': certified['served']['comparison']['date_from'],
+                                    'dateTo': certified['served']['comparison']['date_to']}}
     selected = period.get('comparePeriod')
     if not selected or period.get('compareMode') == 'none':
         data['periodComparison'] = {'enabled': False}
@@ -1862,7 +2019,25 @@ def _attach_account_period_comparison(data, client, advertiser_id, period):
     current_financial_verified = bool(data.get('accountDailySeries')) and not any(
         row.get('partial', True) for row in data['accountDailySeries'])
     if current_financial_verified:
-        previous = _previous_period_compact(client, advertiser_id, selected)
+        if certified:
+            snapshot, _error = _certified_comparison_snapshot(client, advertiser_id, certified, 'comparison')
+            if snapshot is None:
+                raise CertifiedComparisonUnavailable(_error)
+            previous = _certified_period_compact(snapshot)
+            returns = _fetch_dash_ads_json("/internal/dash-ads/returns-summary", {
+                "client": client, "date_from": selected["dateFrom"], "date_to": selected["dateTo"],
+            })
+            amount = returns.get("amount")
+            if (returns.get("ok") is True and returns.get("complete") is True
+                    and returns.get("client_id") == client and returns.get("date_from") == selected["dateFrom"]
+                    and returns.get("date_to") == selected["dateTo"]
+                    and isinstance(amount, (int, float)) and not isinstance(amount, bool)
+                    and math.isfinite(amount) and amount >= 0):
+                count = returns.get("returned_orders_count")
+                previous["kpis"].update(returnsAvailable=True, returnsAmount=amount,
+                    returnsOrdersCount=count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None)
+        else:
+            previous = _previous_period_compact(client, advertiser_id, selected)
     else:
         # Financial comparison cannot be certified from a partial current
         # window. Do not allocate a second full product/history dashboard just
@@ -3828,6 +4003,19 @@ class Handler(BaseHTTPRequestHandler):
                     _send_json(self, {"ok": False, "error": "parametros_invalidos"}, 400)
                     return
                 partial = (qs.get("partial", ["1"])[0] or "1") != "0"
+                if "publication_id" in qs:
+                    if (set(qs) - {"codes", "date_from", "date_to", "partial", "publication_id", "days"}
+                            or any(len(values) != 1 for values in qs.values())):
+                        _send_json(self, {"ok": False, "error": "parametros_invalidos"}, 400, private=True)
+                        return
+                    try:
+                        days = int(qs.get("days", [""])[0])
+                    except ValueError:
+                        _send_json(self, {"ok": False, "error": "parametros_invalidos"}, 400, private=True)
+                        return
+                    payload, status = _certified_item_daily(client_id, codes, date_from, date_to, qs["publication_id"][0], days)
+                    _send_json(self, payload, status, private=True)
+                    return
                 _send_json(self, _item_daily_payload(client_id, codes, date_from, date_to, partial))
                 return
             if path == "/online/consolidado/item-daily":
@@ -4042,6 +4230,7 @@ class Handler(BaseHTTPRequestHandler):
                         date_from=period["dateFrom"],
                         date_to=period["dateTo"],
                         requested_period=period,
+                        prefer_certified=not is_demo,
                     )
                     if not dashboard_data:
                         if message.startswith(ONLINE_CACHE_PENDING_PREFIX):
@@ -4066,9 +4255,13 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     from gerar_dashboard_ads_ml import _compact_dashboard_transport
                     dashboard_data = _compact_dashboard_transport(dashboard_data)
-                    _attach_account_period_comparison(
-                        dashboard_data, client_id, (link['advertiser_id'] or '').strip(), period
-                    )
+                    try:
+                        _attach_account_period_comparison(
+                            dashboard_data, client_id, (link['advertiser_id'] or '').strip(), period
+                        )
+                    except CertifiedComparisonUnavailable as exc:
+                        _send_html(self, templates.render_online_cache_blocked(str(exc)), 409)
+                        return
                     if not is_demo:
                         _strip_item_daily_series(dashboard_data)
                         from gerar_dashboard_ads_ml import _dedupe_group_children

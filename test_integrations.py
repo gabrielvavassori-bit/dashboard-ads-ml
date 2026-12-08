@@ -953,6 +953,24 @@ class HTTPRouteTests(unittest.TestCase):
             conn.execute("DELETE FROM self_signup_tokens")
         finally:
             conn.close()
+        class UnavailableAgent(BaseHTTPRequestHandler):
+            def do_GET(self):
+                raw = b'{"ok":false,"error":"synthetic_upstream_unavailable"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args):
+                pass
+
+        # Unconfigured HTTP fixtures must never reach the production agent.
+        cls.agent = ThreadingHTTPServer(("127.0.0.1", 0), UnavailableAgent)
+        cls.agent_thread = threading.Thread(target=cls.agent.serve_forever, daemon=True)
+        cls.agent_thread.start()
+        cls.agent_base_patch = patch.object(app, "AGENTE_ML_BASE_URL", f"http://127.0.0.1:{cls.agent.server_port}")
+        cls.agent_base_patch.start()
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.base_url = f"http://127.0.0.1:{cls.server.server_port}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -963,6 +981,10 @@ class HTTPRouteTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=3)
+        cls.agent_base_patch.stop()
+        cls.agent.shutdown()
+        cls.agent.server_close()
+        cls.agent_thread.join(timeout=3)
 
     def setUp(self):
         self._governance_rule_loader = patch.object(
@@ -2021,6 +2043,97 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertIsNone(data)
         self.assertTrue(message.startswith(app.ONLINE_CACHE_INTEGRITY_PREFIX))
         self.assertIn("vendas não estão completas", message)
+
+    def test_online_holds_certified_kpis_and_chart_instead_of_reading_current_sql(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-page@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            # Real accounts exceed the old 8 MB transport cap. This unused
+            # source block must be accepted within the large-response budget
+            # without being duplicated into the rendered dashboard.
+            agent.responses[f"/internal/dash-ads/certified-comparison/{'1' * 24}/primary"]["diagnostic_padding"] = "X" * 8_000_000
+            request = Request(f"{self.base_url}/online?confirmed=1&period=30d", headers={"Cookie": cookie})
+            with urlopen(request, timeout=10) as response:
+                body = response.read().decode()
+            self.assertIn("Dados de 07/12 em processamento", body)
+            self.assertLess(len(body), 1_000_000)
+            payload = json.JSONDecoder().raw_decode(body.split("const DATA = ", 1)[1])[0]
+            self.assertEqual(payload["meta"]["period"], {"dateFrom": "2026-11-07", "dateTo": "2026-12-06"})
+            self.assertEqual(payload["kpis"]["revenue"], 300)
+            self.assertEqual(payload["kpis"]["investment"], 30)
+            self.assertEqual(sum(row["revenue"] for row in payload["accountDailySeries"]), 300)
+            self.assertEqual(sum(row["investment"] for row in payload["accountDailySeries"]), 30)
+            self.assertEqual(payload["meta"]["certifiedComparison"]["served"]["publication_id"], "1" * 24)
+            self.assertEqual(payload["periodComparison"]["period"], {"dateFrom": "2026-10-08", "dateTo": "2026-11-06"})
+            self.assertEqual(payload["periodComparison"]["metrics"]["revenue"]["status"], "available")
+            self.assertEqual(payload["periodComparison"]["metrics"]["revenue"]["previous"], 150)
+            self.assertEqual(payload["periodComparison"]["metrics"]["revenue"]["change"], 1)
+            self.assertFalse(payload["kpis"]["returnsAvailable"])
+            financial_paths = {path for path, _ in agent.seen if path.endswith(("/sales-daily", "/ads-daily", "/operational-cache"))}
+            self.assertEqual(financial_paths, set())
+            watch = re.search(r'<script data-certified-comparison-watch>(.*?)</script>', body, re.S)
+            self.assertIsNotNone(watch)
+            agent.selection.update(requested_ready=True, state="ready", warning="")
+            agent.selection["served"] = {"publication_id": "2" * 24,
+                "primary": {"date_from": "2026-11-08", "date_to": "2026-12-07", "generation": "new-primary"},
+                "comparison": {"date_from": "2026-10-09", "date_to": "2026-11-07", "generation": "new-comparison"}}
+            probe = "const vm=require('node:vm'); const jobs=[];let reloads=0;const notice={textContent:''};\n"
+            probe += "const sandbox={DATA:" + json.dumps(payload) + ",document:{visibilityState:'visible',querySelector:()=>notice},"
+            probe += "window:{location:{reload:()=>reloads++}},setTimeout:(fn,ms)=>{jobs.push(fn);return 1},"
+            probe += "fetch:(path)=>fetch(" + json.dumps(self.base_url) + "+path,{headers:{Cookie:" + json.dumps(cookie) + "}})};\n"
+            probe += "vm.runInNewContext(" + json.dumps(watch.group(1)) + ",sandbox);\n"
+            probe += "(async()=>{await jobs.shift()();console.log(JSON.stringify({reloads,pending:jobs.length}));})().catch(e=>{console.error(e);process.exitCode=1});"
+            result = subprocess.run(["node"], input=probe, text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"reloads": 1, "pending": 0})
+
+    def test_certified_comparison_keeps_returns_dependent_on_its_own_exact_receipts(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-returns@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent(returns_available=True):
+            with urlopen(Request(f"{self.base_url}/online?confirmed=1&period=30d", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            payload = json.JSONDecoder().raw_decode(body.split("const DATA = ", 1)[1])[0]
+            self.assertTrue(payload["kpis"]["returnsAvailable"])
+            self.assertEqual(payload["periodComparison"]["metrics"]["returnsAmount"]["previous"], 5)
+            self.assertEqual(payload["periodComparison"]["metrics"]["returnsAmount"]["change"], 1)
+
+    def test_online_item_detail_uses_the_same_preserved_publication(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-detail@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            query = urlencode({"codes": "MLB1", "date_from": "2026-11-07", "date_to": "2026-12-06",
+                               "publication_id": "1" * 24, "days": 30, "partial": "0"})
+            with urlopen(Request(f"{self.base_url}/online/item-daily?{query}", headers={"Cookie": cookie}), timeout=10) as response:
+                payload = json.loads(response.read())
+            self.assertTrue(payload["ok"], payload)
+            self.assertEqual(payload["comparison_publication_id"], "1" * 24)
+            self.assertEqual(len(payload["series"]["MLB1"]), 30)
+            self.assertEqual(sum(row["revenue"] for row in payload["series"]["MLB1"]), 300)
+            self.assertEqual(sum(row["investment"] for row in payload["series"]["MLB1"]), 30)
+            self.assertFalse(any(path.endswith(("/sales-daily", "/ads-daily")) for path, _ in agent.seen))
+
+    def test_online_rejects_a_comparison_half_from_another_publication(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-wrong-publication@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            agent.responses[f"/internal/dash-ads/certified-comparison/{'1' * 24}/comparison"]["financial_daily_generation"] = "2" * 24
+            request = Request(f"{self.base_url}/online?confirmed=1&period=30d", headers={"Cookie": cookie})
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(request, timeout=10)
+            self.assertEqual(rejected.exception.code, 409)
+            body = rejected.exception.read().decode()
+            rejected.exception.close()
+            self.assertNotIn("const DATA =", body)
+            self.assertNotIn("Baixar HTML com dados", body)
 
     def test_comparison_readiness_uses_the_session_account_and_reports_the_held_pair(self):
         user_id, cookie = self._login_cookie("continuity@example.com")
