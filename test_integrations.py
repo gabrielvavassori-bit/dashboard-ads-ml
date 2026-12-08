@@ -2109,6 +2109,109 @@ class HTTPRouteTests(unittest.TestCase):
             self.assertEqual(payload["accounts"], {})
             self.assertFalse(payload["financial_values_included"])
 
+    def test_consolidated_page_keeps_accounts_and_previous_summary_on_the_common_certified_cutoff(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent, add_certified_account
+        user_id, cookie = self._login_cookie("common-page@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        first = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", nickname="Loja A", slot_number=1)
+        second = db.upsert_user_ml_link(user_id, client_id="cliente-ahead", advertiser_id="123", nickname="Loja B", slot_number=2)
+        with certified_agent() as agent:
+            old = add_certified_account(agent, "cliente-ahead", "2" * 24)
+            agent.selections[("cliente-ahead", "2026-12-06")] = deepcopy(old)
+            old.update(requested_ready=True, state="ready")
+            old["served"]["publication_id"] = "3" * 24
+            for role in ("primary", "comparison"):
+                old["served"][role].update(old["requested"][role])
+            with urlopen(Request(f"{self.base_url}/online/consolidado", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            self.assertIn("Dados de 07/12 em processamento", body)
+            config = json.loads(re.search(r'id="comparison-request">(.*?)</script>', body, re.S).group(1))
+            self.assertEqual(config["current"]["revenue"], 600)
+            self.assertEqual(config["current"]["investment"], 60)
+            self.assertEqual(config["period"]["dateTo"], "2026-12-06")
+            self.assertEqual(config["previous"][str(first)]["revenue"], 150)
+            self.assertEqual(config["previous"][str(second)]["revenue"], 150)
+            chart = json.loads(re.search(r'id="consolidated-daily">(.*?)</script>', body, re.S).group(1))
+            self.assertEqual(sum(row["revenue"] for row in chart), 600)
+            self.assertFalse(any(path.endswith(("/operational-cache", "/sales-daily", "/ads-daily")) for path, _ in agent.seen))
+
+    def test_consolidated_detail_remains_on_its_account_publication_after_the_account_advances(self):
+        from comparison_http_fixture import certified_agent, add_certified_account
+        user_id, cookie = self._login_cookie("common-detail@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        second = db.upsert_user_ml_link(user_id, client_id="cliente-second", advertiser_id="123", slot_number=2)
+        with certified_agent() as agent:
+            old = add_certified_account(agent, "cliente-second", "2" * 24)
+            with urlopen(Request(f"{self.base_url}/online/consolidado", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            period = json.loads(re.search(r'id="consolidated-period">(.*?)</script>', body, re.S).group(1))
+            self.assertIn("publications", period)
+            self.assertEqual(period["publications"][str(second)], "2" * 24)
+            old["served"]["publication_id"] = "3" * 24
+            query = urlencode(dict(account_id=second, codes="MLB1", date_from=period["dateFrom"],
+                                   date_to=period["dateTo"], days=30, publication_id=period["publications"][str(second)]))
+            with urlopen(Request(f"{self.base_url}/online/consolidado/item-daily?{query}",
+                                 headers={"Cookie": cookie}), timeout=10) as response:
+                payload = json.loads(response.read())
+            self.assertEqual(payload["comparison_publication_id"], "2" * 24)
+            self.assertEqual(sum(row["revenue"] for row in payload["series"]["MLB1"]), 300)
+            self.assertFalse(any(path.endswith(("/sales-daily", "/ads-daily")) for path, _ in agent.seen))
+
+    def test_consolidated_browser_advances_only_when_all_selected_accounts_share_the_new_cutoff(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent, add_certified_account
+        user_id, cookie = self._login_cookie("common-watch@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        db.upsert_user_ml_link(user_id, client_id="cliente-second", advertiser_id="123", slot_number=2)
+        with certified_agent() as agent:
+            second = add_certified_account(agent, "cliente-second", "2" * 24)
+            agent.selections[(agent.client, "2026-12-06")] = deepcopy(agent.selection)
+            with urlopen(Request(f"{self.base_url}/online/consolidado", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            watch = re.search(r'<script data-certified-consolidated-watch>(.*?)</script>', body, re.S)
+            self.assertIsNotNone(watch)
+            config = re.search(r'id="certified-consolidated-selection">(.*?)</script>', body, re.S).group(1)
+            for selection, publication, expected in ((agent.selection, "3" * 24, 0), (second, "4" * 24, 1)):
+                selection.update(state="ready", requested_ready=True)
+                selection["served"]["publication_id"] = publication
+                for role in ("primary", "comparison"):
+                    selection["served"][role].update(selection["requested"][role])
+                probe = "const vm=require('node:vm');const jobs=[];let reloads=0;const notice={textContent:''};"
+                probe += "const sandbox={document:{visibilityState:'visible',getElementById:()=>({textContent:" + json.dumps(config) + "}),querySelector:()=>notice},"
+                probe += "window:{location:{reload:()=>reloads++}},URLSearchParams,AbortController,clearTimeout,setTimeout:(fn,ms)=>ms===60000?(jobs.push(fn),0):setTimeout(fn,ms),"
+                probe += "fetch:(path,opts)=>fetch(" + json.dumps(self.base_url) + "+path,{...opts,headers:{Cookie:" + json.dumps(cookie) + "}})};"
+                probe += "vm.runInNewContext(" + json.dumps(watch.group(1)) + ",sandbox);"
+                probe += "(async()=>{await jobs.shift()();console.log(JSON.stringify({reloads}));})().catch(e=>{console.error(e);process.exitCode=1});"
+                result = subprocess.run(["node"], input=probe, text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["reloads"], expected)
+
+    def test_consolidated_pair_loss_blocks_the_whole_financial_page_and_custom_never_holds(self):
+        from comparison_http_fixture import certified_agent, add_certified_account
+        user_id, cookie = self._login_cookie("common-corrupt@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        db.upsert_user_ml_link(user_id, client_id="cliente-second", advertiser_id="123", slot_number=2)
+        with certified_agent() as agent:
+            add_certified_account(agent, "cliente-second", "2" * 24)
+            agent.responses[("cliente-second", f"/internal/dash-ads/certified-comparison/{'2' * 24}/comparison")]["financial_daily_generation"] = "3" * 24
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(Request(f"{self.base_url}/online/consolidado", headers={"Cookie": cookie}), timeout=10)
+            self.assertEqual(rejected.exception.code, 409)
+            body = rejected.exception.read().decode()
+            rejected.exception.close()
+            self.assertNotIn('id="comparison-request"', body)
+            self.assertNotIn('id="consolidated-daily"', body)
+            agent.seen.clear()
+            with urlopen(Request(f"{self.base_url}/online/consolidado?period=custom&date_from=2026-11-01&date_to=2026-11-10",
+                                 headers={"Cookie": cookie}), timeout=10) as response:
+                custom = response.read().decode()
+            self.assertNotIn("data-certified-consolidated-watch", custom)
+            self.assertFalse(any("certified-comparison" in path for path, _ in agent.seen))
+
     def test_online_holds_certified_kpis_and_chart_instead_of_reading_current_sql(self):
         from comparison_http_fixture import certified_agent
         user_id, cookie = self._login_cookie("sealed-page@example.com")

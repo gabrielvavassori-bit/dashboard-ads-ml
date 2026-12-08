@@ -1081,7 +1081,7 @@ def _item_daily_payload(client: str, codes: list[str], date_from: str, date_to: 
     return response
 
 
-def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from: str = "", date_to: str = "", requested_period: dict | None = None, *, prefer_certified: bool = False) -> tuple[dict | None, str]:
+def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from: str = "", date_to: str = "", requested_period: dict | None = None, *, prefer_certified: bool = False, comparison_selection: dict | None = None) -> tuple[dict | None, str]:
     """Converte apenas o cache autenticado do agente em dados para o Dash ADS."""
     requested_at = datetime.now().astimezone().isoformat(timespec="seconds")
     requested_from = date_from or (requested_period or {}).get("dateFrom") or ""
@@ -1092,8 +1092,10 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
     certified_selection = None
     latest_payload = None
     cache_error = ""
-    if prefer_certified and (requested_period or {}).get("mode") in {"7d", "15d", "30d"} and requested_period.get("compareMode") == "previous":
-        selection, _status = _certified_comparison_selection(client, requested_period)
+    if comparison_selection is not None or (prefer_certified and (requested_period or {}).get("mode") in {"7d", "15d", "30d"} and requested_period.get("compareMode") == "previous"):
+        selection = comparison_selection
+        if selection is None:
+            selection, _status = _certified_comparison_selection(client, requested_period)
         if selection.get("served_certified"):
             latest_payload, cache_error = _certified_comparison_snapshot(client, advertiser_id, selection, "primary")
             if latest_payload is None:
@@ -4115,6 +4117,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not codes or len(codes) > _ITEM_DAILY_MAX_CODES or not valid_period:
                     _send_json(self, {"ok": False, "error": "invalid_parameters"}, 400)
                     return
+                if "publication_id" in qs:
+                    try:
+                        days = int(qs.get("days", [""])[0])
+                    except ValueError:
+                        _send_json(self, {"ok": False, "error": "invalid_parameters"}, 400, private=True)
+                        return
+                    payload, status = _certified_item_daily((links[account_id]["client_id"] or "").strip(), codes,
+                                                           start, end, qs["publication_id"][0], days)
+                    _send_json(self, payload, status, private=True)
+                    return
                 _send_json(self, _item_daily_payload((links[account_id]["client_id"] or "").strip(), codes, start, end, False))
                 return
             if path == "/online/consolidado/comparison":
@@ -4205,6 +4217,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 import consolidated_dashboard
                 import gc
+                common = {}
+                if mode in {"7d", "15d", "30d"}:
+                    common, _status = _consolidated_comparison_selection([permitted[key] for key in sorted(selected_ids)], period)
+                    if common.get("served_certified"):
+                        period = {**period, "dateFrom": common["served"]["primary"]["date_from"],
+                                  "dateTo": common["served"]["primary"]["date_to"],
+                                  "comparePeriod": {"dateFrom": common["served"]["comparison"]["date_from"],
+                                                    "dateTo": common["served"]["comparison"]["date_to"]},
+                                  "certifiedComparison": common}
                 projections, failures, delivered_account_ids = [], [], []
                 for account_id in sorted(selected_ids):
                     link = permitted[account_id]
@@ -4214,15 +4235,27 @@ class Handler(BaseHTTPRequestHandler):
                             advertiser_id=(link["advertiser_id"] or "").strip(),
                             date_from=period["dateFrom"], date_to=period["dateTo"],
                             requested_period=period,
+                            **({"comparison_selection": common["accounts"][str(account_id)]} if common.get("served_certified") else {}),
                         )
                     if dashboard_data:
-                        _attach_official_account_metrics(dashboard_data, (link["client_id"] or "").strip(),
-                                                         period["dateFrom"], period["dateTo"])
+                        if common.get("served_certified"):
+                            try:
+                                _attach_account_period_comparison(dashboard_data, (link["client_id"] or "").strip(),
+                                                                  (link["advertiser_id"] or "").strip(), period)
+                            except CertifiedComparisonUnavailable:
+                                _send_html(self, templates.render_error_page("A dupla certificada mudou ou perdeu sua comprovação. Verifique novamente."), 409)
+                                return
+                        else:
+                            _attach_official_account_metrics(dashboard_data, (link["client_id"] or "").strip(),
+                                                             period["dateFrom"], period["dateTo"])
                         projections.append(consolidated_dashboard.project_account(link, dashboard_data))
                         delivered_account_ids.append(account_id)
                         del dashboard_data
                         gc.collect()
                     else:
+                        if common.get("served_certified"):
+                            _send_html(self, templates.render_error_page("A dupla certificada mudou ou perdeu sua comprovação. Verifique novamente."), 409)
+                            return
                         failures.append(link["official_store"] or link["nickname"] or link["client_id"])
                 _send_html(self, consolidated_dashboard.render(
                     links, selected_ids, period, projections, failures,

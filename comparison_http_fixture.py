@@ -12,6 +12,18 @@ import app
 from test_online_periods import complete_integrity_contract
 
 
+def add_certified_account(agent, client, publication):
+    """Clone synthetic wire data for a second independently scoped account."""
+    def clone(value):
+        return json.loads(json.dumps(value).replace(agent.client, client).replace("1" * 24, publication))
+    selection = clone(agent.selection)
+    agent.selections[(client, "")] = selection
+    for key, payload in list(agent.responses.items()):
+        if isinstance(key, str) and key.startswith("/internal/dash-ads/certified-comparison/"):
+            agent.responses[(client, key.replace("1" * 24, publication))] = clone(payload)
+    return selection
+
+
 @contextmanager
 def certified_agent(*, returns_available=False, visits_available=False):
     client = "cliente-continuity"
@@ -95,7 +107,8 @@ def certified_agent(*, returns_available=False, visits_available=False):
             scoped = (url.path, query.get("date_from", [""])[0], query.get("date_to", [""])[0])
             payload = (selections.get((query.get("client_id", [""])[0], query.get("before", [""])[0]), {"ok": False})
                        if url.path == "/internal/dash-ads/certified-comparison"
-                       else responses.get(scoped, responses.get(url.path, {"ok": False})))
+                       else responses.get((query.get("client_id", [""])[0], url.path),
+                                          responses.get(scoped, responses.get(url.path, {"ok": False}))))
             raw = json.dumps(payload).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

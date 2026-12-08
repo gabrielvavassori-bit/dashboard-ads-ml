@@ -46,6 +46,10 @@ jobs:
           test_integrations.HTTPRouteTests.test_certified_finance_does_not_discard_independently_verified_visits
           test_integrations.HTTPRouteTests.test_consolidated_readiness_selects_a_common_historical_cutoff_without_loading_values
           test_integrations.HTTPRouteTests.test_consolidated_readiness_does_not_substitute_an_ahead_pair_or_a_foreign_account
+          test_integrations.HTTPRouteTests.test_consolidated_page_keeps_accounts_and_previous_summary_on_the_common_certified_cutoff
+          test_integrations.HTTPRouteTests.test_consolidated_detail_remains_on_its_account_publication_after_the_account_advances
+          test_integrations.HTTPRouteTests.test_consolidated_browser_advances_only_when_all_selected_accounts_share_the_new_cutoff
+          test_integrations.HTTPRouteTests.test_consolidated_pair_loss_blocks_the_whole_financial_page_and_custom_never_holds
       - name: REGRESSION-090 Eduzz offline access and admin block
         env:
           RODAR_SCHEDULER: "0"

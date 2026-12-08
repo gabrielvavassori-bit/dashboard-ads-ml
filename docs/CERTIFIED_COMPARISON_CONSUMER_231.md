@@ -1,5 +1,13 @@
 # #231 — consulta de prontidão, primeira fatia do consumidor
 
+## Página consolidada — valores e interação pinados
+
+A seleção conjunta antecede a leitura de valores e é passada ao construtor, sem selecionar novamente a conta individual. Todas as projeções usam o mesmo corte servido, com datas solicitadas preservadas no metadado. O resumo comparativo é calculado com a metade anterior da mesma publicação por conta e embutido de forma compacta; não busca um segundo dashboard nem SQL financeiro corrente. Falha de qualquer metade interrompe a entrega financeira conjunta409. Visitas/cancelamentos e devoluções continuam exigindo suas fontes independentes.
+
+O detalhe por anúncio envia o publication_id específico da conta e a duração da janela exibida. A resposta precisa corresponder a essa publicação, conta e datas; uma atualização posterior da conta não muda o detalhe aberto. O observador consulta somente metadados do conjunto autenticado e recarrega apenas quando todas as contas selecionadas compartilham um corte posterior. Tem timeout, não sobrepõe consultas e para em401/403. Sem dupla comum, o caminho operacional exato existente continua explícito; períodos customizados não consultam histórico nem recebem hold.
+
+TDD HTTP/Node: página600 de receita/60 de investimento com anteriores150+150; detalhe300 mantido após avanço; uma conta pronta não recarrega, ambas prontas recarregam; metade divergente409 sem valores e custom sem consulta histórica. RED→GREEN nos três fluxos novos; controle negativo e módulo consolidado:34 testes OK,6.582s. Compilação sem erro. Uma colisão local de nome na renderização foi detectada pelos testes e corrigida antes desta entrega. Guard, suíte completa e revisão ainda pendentes. Não houve deploy ou chamada ML real e #231/#210 continuam abertas.
+
 Base fixa `099acd2` de origin/main. O produtor está em agente-ml PR236; esta fatia **não** conclui a tela ou a continuidade diária.
 
 ## Seleção conjunta de metadados do consolidado
