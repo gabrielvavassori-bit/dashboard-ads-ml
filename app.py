@@ -1813,11 +1813,17 @@ def _certified_comparison_selection(client: str, period: dict) -> tuple[dict, in
     source = _fetch_dash_ads_json("/internal/dash-ads/certified-comparison", {"client_id": client, "days": days})
     if (source.get("client_id") != client or source.get("read_only") is not True
             or source.get("financial_values_included") is not False or source.get("requested") != requested
+            or not isinstance(source.get("state"), str)
+            or not isinstance(source.get("served_certified"), bool)
+            or not isinstance(source.get("requested_ready"), bool)
             or source.get("state") not in {"ready", "processing", "late", "failure"}):
         return {**failure, "error": "comparison_selection_invalid"}, 502
     result = {**failure, "requested": requested, "state": source["state"],
               "warning": str(source.get("warning") or "")[:300]}
     if source.get("served_certified") is not True:
+        if (source.get("ok") is not False or source.get("served") is not None
+                or source.get("requested_ready") is not False or source["state"] == "ready"):
+            return {**failure, "requested": requested, "error": "comparison_selection_invalid"}, 502
         return result, 503 if source.get("http_status") == 503 else 202
     try:
         served = source["served"]

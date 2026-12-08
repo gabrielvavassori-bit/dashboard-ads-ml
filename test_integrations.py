@@ -2072,6 +2072,22 @@ class HTTPRouteTests(unittest.TestCase):
             self.assertEqual(response.headers.get("Cache-Control"), "no-store")
             self.assertEqual(seen, [("/internal/dash-ads/certified-comparison", {"client_id": ["cliente-continuity"], "days": ["30"]})])
             self.assertFalse(payload["financial_values_included"])
+            for malformed in (
+                {"served_certified": False, "served": None, "requested_ready": True, "state": "ready"},
+                {"served_certified": False, "served": None, "requested_ready": False, "state": []},
+                {"served_certified": False, "served": None, "requested_ready": False, "state": {}},
+            ):
+                with self.subTest(upstream_state=malformed["state"]):
+                    answer.update(malformed)
+                    with patch.object(app, "AGENTE_ML_BASE_URL", f"http://127.0.0.1:{upstream.server_port}"), patch.object(app, "datetime", Clock):
+                        with self.assertRaises(HTTPError) as caught:
+                            urlopen(request, timeout=5)
+                    self.assertEqual(caught.exception.code, 502)
+                    rejected = json.loads(caught.exception.read())
+                    caught.exception.close()
+                    self.assertEqual(rejected["state"], "failure")
+                    self.assertEqual(rejected["error"], "comparison_selection_invalid")
+                    self.assertIsNone(rejected["served"])
         finally:
             upstream.shutdown()
             upstream.server_close()
