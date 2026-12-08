@@ -312,11 +312,14 @@ def _redirect(handler, location: str, set_cookie: str | list[str] | tuple[str, .
     handler.end_headers()
 
 
-def _send_json(handler, payload: dict, status: int = 200):
+def _send_json(handler, payload: dict, status: int = 200, *, private: bool = False):
     data = json.dumps(payload).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(data)))
+    if private:
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Vary", "Cookie")
     handler.end_headers()
     handler.wfile.write(data)
 
@@ -1793,6 +1796,51 @@ def _previous_period_compact(client, advertiser_id, selected):
             _PREVIOUS_PERIOD_CACHE.pop(next(iter(_PREVIOUS_PERIOD_CACHE)))
         _PREVIOUS_PERIOD_CACHE[key] = (_time.time() + _PREVIOUS_PERIOD_CACHE_TTL_SECONDS, compact)
     return copy.deepcopy(compact)
+
+
+def _certified_comparison_selection(client: str, period: dict) -> tuple[dict, int]:
+    """Metadata only, scoped to the authenticated account and rolling request."""
+    failure = {"ok": False, "read_only": True, "client_id": client,
+               "served": None, "served_certified": False, "requested_ready": False,
+               "financial_values_included": False, "state": "failure"}
+    if period.get("mode") not in {"7d", "15d", "30d"} or period.get("compareMode") != "previous" or period.get("error"):
+        return {**failure, "error": "rolling_comparison_required"}, 400
+    days = int(period["mode"][:-1])
+    requested = {
+        "primary": {"date_from": period["dateFrom"], "date_to": period["dateTo"]},
+        "comparison": {"date_from": period["comparePeriod"]["dateFrom"], "date_to": period["comparePeriod"]["dateTo"]},
+    }
+    source = _fetch_dash_ads_json("/internal/dash-ads/certified-comparison", {"client_id": client, "days": days})
+    if (source.get("client_id") != client or source.get("read_only") is not True
+            or source.get("financial_values_included") is not False or source.get("requested") != requested
+            or source.get("state") not in {"ready", "processing", "late", "failure"}):
+        return {**failure, "error": "comparison_selection_invalid"}, 502
+    result = {**failure, "requested": requested, "state": source["state"],
+              "warning": str(source.get("warning") or "")[:300]}
+    if source.get("served_certified") is not True:
+        return result, 503 if source.get("http_status") == 503 else 202
+    try:
+        served = source["served"]
+        publication_id = served["publication_id"]
+        if not isinstance(publication_id, str) or not re.fullmatch(r"[0-9a-f]{24}", publication_id):
+            raise ValueError("invalid_publication")
+        clean = {"publication_id": publication_id}
+        for role in ("primary", "comparison"):
+            part = served[role]
+            start, end = date.fromisoformat(part["date_from"]), date.fromisoformat(part["date_to"])
+            if ((end - start).days + 1 != days or part["date_from"] != start.isoformat() or part["date_to"] != end.isoformat()
+                    or not isinstance(part["generation"], str) or not 1 <= len(part["generation"]) <= 160):
+                raise ValueError("invalid_period")
+            clean[role] = {key: part[key] for key in ("date_from", "date_to", "generation")}
+        if (date.fromisoformat(clean["comparison"]["date_to"]) + timedelta(days=1) != date.fromisoformat(clean["primary"]["date_from"])
+                or clean["primary"]["date_to"] > requested["primary"]["date_to"]):
+            raise ValueError("invalid_adjacent_pair")
+        ready = clean["primary"]["date_to"] == requested["primary"]["date_to"]
+        if source.get("ok") is not True or source.get("requested_ready") is not ready or (source["state"] == "ready") != ready:
+            raise ValueError("invalid_readiness")
+        return {**result, "ok": True, "served": clean, "served_certified": True, "requested_ready": ready}, 200
+    except (TypeError, KeyError, ValueError):
+        return {**failure, "requested": requested, "error": "comparison_selection_invalid"}, 502
 
 
 def _attach_account_period_comparison(data, client, advertiser_id, period):
@@ -3422,6 +3470,26 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/healthz":
                 _send_json(self, {"ok": True, "revision": os.environ.get("RENDER_GIT_COMMIT", "")[:12]})
+                return
+            if path == "/online/comparison-readiness":
+                user, token = _current_user(self)
+                if not user:
+                    _send_json(self, {"ok": False, "error": "unauthorized"}, 401)
+                    return
+                if beta_config.BETA_MODE and not _beta_access_allowed(user):
+                    _send_json(self, {"ok": False, "error": "beta_not_allowed"}, 403)
+                    return
+                query = parse_qs(url.query or "", keep_blank_values=True)
+                if set(query) - {"period"} or len(query.get("period", [])) > 1:
+                    _send_json(self, {"ok": False, "error": "invalid_comparison_scope"}, 400)
+                    return
+                link, _, _ = _current_ml_account(user, token)
+                if not link or not str(link["client_id"] or "").strip():
+                    _send_json(self, {"ok": False, "error": "account_required"}, 400)
+                    return
+                period = _resolve_online_period(mode=query.get("period", ["30d"])[0], compare="previous")
+                payload, status = _certified_comparison_selection(str(link["client_id"]).strip(), period)
+                _send_json(self, payload, status, private=True)
                 return
             if beta_config.BETA_MODE and (path == "/admin" or path.startswith("/admin/")):
                 target = beta_config.BETA_SHARED_AUTH_URL.rstrip("/") + path

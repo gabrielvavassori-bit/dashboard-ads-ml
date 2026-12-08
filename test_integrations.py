@@ -2022,6 +2022,61 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertTrue(message.startswith(app.ONLINE_CACHE_INTEGRITY_PREFIX))
         self.assertIn("vendas não estão completas", message)
 
+    def test_comparison_readiness_uses_the_session_account_and_reports_the_held_pair(self):
+        user_id, cookie = self._login_cookie("continuity@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                               nickname="Conta teste", advertiser_id="123", slot_number=1)
+        seen = []
+        answer = {
+            "ok": True, "read_only": True, "client_id": "cliente-continuity", "served_certified": True,
+            "requested_ready": False, "state": "processing", "financial_values_included": False,
+            "requested": {"primary": {"date_from": "2026-11-08", "date_to": "2026-12-07"},
+                          "comparison": {"date_from": "2026-10-09", "date_to": "2026-11-07"}},
+            "served": {"publication_id": "1" * 24,
+                       "primary": {"date_from": "2026-11-07", "date_to": "2026-12-06", "generation": "old-primary"},
+                       "comparison": {"date_from": "2026-10-08", "date_to": "2026-11-06", "generation": "old-comparison"}},
+            "warning": "Dados de 07/12 em processamento. Exibindo dados certificados até 06/12.",
+        }
+
+        class AgentHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((urlparse(self.path).path, parse_qs(urlparse(self.path).query)))
+                body = json.dumps(answer).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                value = datetime(2026, 12, 8, 12, tzinfo=app.ONLINE_TZ)
+                return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), AgentHandler)
+        worker = threading.Thread(target=upstream.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with patch.object(app, "AGENTE_ML_BASE_URL", f"http://127.0.0.1:{upstream.server_port}"), patch.object(app, "datetime", Clock):
+                request = Request(f"{self.base_url}/online/comparison-readiness?period=30d", headers={"Cookie": cookie})
+                with urlopen(request, timeout=5) as response:
+                    payload = json.loads(response.read())
+            self.assertEqual(response.status, 200)
+            self.assertEqual(payload["served"], answer["served"])
+            self.assertEqual(payload["requested"], answer["requested"])
+            self.assertEqual(payload["warning"], answer["warning"])
+            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            self.assertEqual(seen, [("/internal/dash-ads/certified-comparison", {"client_id": ["cliente-continuity"], "days": ["30"]})])
+            self.assertFalse(payload["financial_values_included"])
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            worker.join(timeout=3)
+
     def test_online_requires_beta_confirmation_before_redirect(self):
         user_id, cookie = self._login_cookie("warn@example.com")
         db.set_user_ml_slot_limit(user_id, 2)

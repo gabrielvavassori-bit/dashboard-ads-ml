@@ -33,6 +33,10 @@ jobs:
           test_integrations.HTTPRouteTests.test_sales_intelligence_integrity_block_hides_online_recommendations
           test_antiregression_hook.AntiregressionStopHookTests
           test_offline_import.py
+      - name: REGRESSION-104 certified comparison metadata (initial consumer slice)
+        env:
+          RODAR_SCHEDULER: "0"
+        run: python -m unittest -v test_integrations.HTTPRouteTests.test_comparison_readiness_uses_the_session_account_and_reports_the_held_pair
       - name: REGRESSION-090 Eduzz offline access and admin block
         env:
           RODAR_SCHEDULER: "0"
