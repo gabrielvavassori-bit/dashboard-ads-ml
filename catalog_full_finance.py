@@ -1,0 +1,149 @@
+"""Bounded server-side check using the dashboard's existing financial model.
+
+A successful margin check is NOT a verified two-offer price proposal. Commercial,
+stock, promotion and competitiveness proofs must still be supplied separately.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+import unicodedata
+from functools import lru_cache
+
+
+class QuoteGap(ValueError):
+    """A material input or runtime proof is unavailable."""
+
+
+def _number(value, *, maximum=100_000_000, gap="financial_numeric_input_missing"):
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= maximum:
+        raise QuoteGap(gap)
+    return float(value)
+
+
+def _sku_key(value):
+    return re.sub(" +", " ", unicodedata.normalize("NFKC", value).strip()).upper()
+
+
+def _sku_value(mapping, sku):
+    if not isinstance(mapping, dict):
+        raise QuoteGap("financial_sku_profile_missing")
+    matches = [value for key, value in mapping.items() if isinstance(key, str) and _sku_key(key) == _sku_key(sku)]
+    if len(matches) != 1:
+        raise QuoteGap("financial_sku_profile_ambiguous_or_missing")
+    return matches[0]
+
+
+def _verified_receipt(payload, secret):
+    receipt, signature = payload.get("receipt"), payload.get("receipt_signature")
+    if not isinstance(receipt, dict) or not isinstance(signature, str) or not re.fullmatch("[a-f0-9]{64}", signature):
+        raise QuoteGap("official_receipt_missing")
+    key = hmac.new(secret.encode("utf-8"), b"catalog-full-financial-receipt-v1", hashlib.sha256).digest()
+    try:
+        raw = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
+    except (TypeError, ValueError, RecursionError):
+        raise QuoteGap("official_receipt_invalid") from None
+    if not hmac.compare_digest(hmac.new(key, raw, hashlib.sha256).hexdigest(), signature):
+        raise QuoteGap("official_receipt_signature_invalid")
+    if (receipt.get("schema_version") != "catalog-full-receipt/v1"
+            or receipt.get("source") != "mercado_livre_live_quote"
+            or receipt.get("client_id") != payload["client_id"]
+            or receipt.get("seller_id") != payload["seller_id"]
+            or receipt.get("currency_id") != "BRL"
+            or not isinstance(receipt.get("sku"), str) or not receipt["sku"].strip()
+            or not isinstance(receipt.get("item_id"), str) or not re.fullmatch(r"MLB\d+", receipt["item_id"])):
+        raise QuoteGap("official_receipt_binding_invalid")
+    issued, expires = receipt.get("observed_at"), receipt.get("expires_at")
+    now = time.time()
+    if (type(issued) is not int or type(expires) is not int or issued > now + 120
+            or expires <= now or not 0 < expires - issued <= 600):
+        raise QuoteGap("official_receipt_expired_or_invalid")
+    quote = receipt.get("receipt_quote")
+    if not isinstance(quote, dict) or quote.get("available") is not True:
+        raise QuoteGap("official_receipt_unavailable")
+    values = {name: _number(quote.get(name)) for name in (
+        "price", "sale_fee", "shipping_cost", "rebate", "receipt_before_cost_tax")}
+    if values["price"] <= 0 or abs(values["receipt_before_cost_tax"] - (
+            values["price"] - values["sale_fee"] - values["shipping_cost"] + values["rebate"])) > .010001:
+        raise QuoteGap("official_receipt_amounts_inconsistent")
+    return receipt
+
+
+@lru_cache(maxsize=1)
+def _existing_model():
+    # The versioned UI remains the single formula source. No fiscal/fee table is
+    # reimplemented here; exact function anchors fail closed if that API changes.
+    source = Path(__file__).with_name("gerar_dashboard_ads_ml.py").read_text(encoding="utf-8")
+    fragments = []
+    for first, last in (("    function promotionEffectivePrice(", "    function promotionDiscountBreakdown("),
+                        ("    function promotionDifalValue(", "    function promotionMarginCell(")):
+        if source.count(first) != 1 or source.count(last) != 1:
+            raise QuoteGap("financial_model_source_unavailable")
+        fragments.append(source[source.index(first):source.index(last)].replace("{{", "{").replace("}}", "}"))
+    constants = re.findall(r"    const financeDifalDoubleBaseStates = new Set\([^\n]+;", source)
+    if len(constants) != 1:
+        raise QuoteGap("financial_model_source_unavailable")
+    model = constants[0] + "\n" + "\n".join(fragments)
+    return model, hashlib.sha256(model.encode()).hexdigest()
+
+
+_NODE_RUNNER = r"""
+const fs = require('node:fs'), vm = require('node:vm');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const code = 'const input=JSON.parse(input_json); const financeProfile=input.profile;\n'
+  + input.model + '\nJSON.stringify(promotionFinancialResult(input.row,input.item))';
+const result = vm.runInNewContext(code, {input_json: JSON.stringify(input.data)},
+  {timeout: 300, contextCodeGeneration: {strings: false, wasm: false}});
+process.stdout.write(result);
+"""
+
+
+def check_receipt_margin(profile, payload, secret, render_slot):
+    """Return only a margin verdict, never a price or a financial certification."""
+    try:
+        receipt = _verified_receipt(payload, secret)
+        sku = receipt["sku"]
+        cost = _number(_sku_value(profile.get("costBySku"), sku))
+        fiscal = _sku_value(profile.get("fiscalBySku"), sku)
+        if not isinstance(fiscal, dict) or fiscal.get("taxRegime") != "simple":
+            raise QuoteGap("financial_regime_not_yet_supported")
+        tax = _number(fiscal.get("simpleTaxRate"), maximum=100)
+        minimum = _number(fiscal.get("minimumMarginPercent"), maximum=100,
+                          gap="minimum_margin_missing_or_invalid")
+        if fiscal.get("purchaseTaxTreatment") not in {"included_in_cost", "out_of_scope"}:
+            raise QuoteGap("purchase_tax_treatment_missing")
+        if fiscal.get("evidenceStatus") not in {"user_informed", "document_confirmed"}:
+            raise QuoteGap("financial_input_origin_missing")
+        model, revision = _existing_model()
+        node = shutil.which("node")
+        if not node:
+            raise QuoteGap("financial_model_runtime_unavailable")
+        if not render_slot.acquire(blocking=False):
+            raise QuoteGap("financial_model_busy")
+        try:
+            # Only the matching SKU enters the VM, not the account's cost history.
+            data = {"profile": {"costBySku": {sku: cost}, "fiscalBySku": {sku: {
+                        "taxRegime": "simple", "simpleTaxRate": tax}}},
+                    "item": {"sku": sku}, "row": {"price": receipt["receipt_quote"]["price"],
+                                                      "receipt_quote": receipt["receipt_quote"]}}
+            process = subprocess.run([node, "--max-old-space-size=32", "-e", _NODE_RUNNER],
+                                     input=json.dumps({"model": model, "data": data}, allow_nan=False),
+                                     capture_output=True, text=True, encoding="utf-8", timeout=3, check=True)
+            result = json.loads(process.stdout)
+        finally:
+            render_slot.release()
+        if result.get("available") is not True or type(result.get("margin")) not in (int, float) or not math.isfinite(result["margin"]):
+            raise QuoteGap("financial_model_result_unavailable")
+        return {"evaluated": True, "margin_eligible": result["margin"] + 1e-9 >= minimum,
+                "model_revision": revision, "data_gaps": ["commercial_quote_context_pending"]}
+    except QuoteGap as exc:
+        return {"evaluated": False, "data_gaps": [str(exc)]}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, RecursionError):
+        return {"evaluated": False, "data_gaps": ["financial_model_unavailable"]}

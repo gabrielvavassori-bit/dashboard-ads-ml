@@ -4661,12 +4661,17 @@ class Handler(BaseHTTPRequestHandler):
         if not links or any(str(link.get("ml_user_id") or "") != seller_id for link in links):
             _send_json(self, {"ok": False, "error": "account_identity_unverified"}, 403, private=True)
             return
-        profile = db.get_intelligence_finance_cache(links[0]["user_id"], client_id)["profile"]
+        profile = db.get_intelligence_finance_cache(links[0]["user_id"], client_id, include_sale_costs=False)["profile"]
         # The numeric producer is intentionally not enabled until its verified
         # financial, commercial, stock and expiry checks are all implemented.
         gap = "financial_profile_missing" if not profile else "financial_quote_producer_pending"
+        check = {"evaluated": False}
+        if profile:
+            from catalog_full_finance import check_receipt_margin
+            check = check_receipt_margin(profile, payload, expected, _online_dashboard_semaphore)
         _send_json(self, {"ok": True, "status": "strategy_without_values", "price_quotes": [],
-                          "financial_quotes_verified": False, "data_gaps": [gap], "executed": False},
+                          "financial_quotes_verified": False, "data_gaps": [gap, *check.pop("data_gaps", [])],
+                          "model_check": check, "executed": False},
                    private=True)
 
     def _post_select_ml_account(self):

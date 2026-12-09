@@ -33,6 +33,19 @@ jobs:
           test_integrations.HTTPRouteTests.test_sales_intelligence_integrity_block_hides_online_recommendations
           test_antiregression_hook.AntiregressionStopHookTests
           test_offline_import.py
+      - name: REGRESSION-001 Catalog Full financial preflight
+        env:
+          RODAR_SCHEDULER: "0"
+        run: >-
+          python -m unittest -v
+          test_integrations.HTTPRouteTests.test_catalog_quote_checks_saved_margin_with_the_existing_model_without_releasing_prices
+          test_integrations.HTTPRouteTests.test_catalog_quote_rejects_expired_tampered_or_foreign_receipts_before_model_evaluation
+          test_integrations.HTTPRouteTests.test_catalog_quote_does_not_invent_a_minimum_margin_when_the_policy_is_missing
+          test_integrations.HTTPRouteTests.test_catalog_quote_parallel_checks_share_the_render_capacity_without_overlapping
+          test_integrations.HTTPRouteTests.test_catalog_quote_rejects_unauthorized_or_mismatched_account_requests
+          test_integrations.HTTPRouteTests.test_catalog_quote_does_not_accept_caller_margin_flags_without_saved_finance
+          test_integrations.HTTPRouteTests.test_catalog_quote_saved_finance_does_not_certify_unproved_receipts
+          test_integrations.HTTPRouteTests.test_catalog_quote_rejects_invalid_and_oversized_requests_without_values
       - name: REGRESSION-104 pinned comparison page and metadata
         env:
           RODAR_SCHEDULER: "0"

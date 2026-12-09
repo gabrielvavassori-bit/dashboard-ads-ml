@@ -107,6 +107,7 @@
         "gerar_dashboard_ads_ml.py",
         "auth.py",
         "beta_bridge.py",
+        "catalog_full_finance.py",
         "test_regression_001_snapshot_integrity.py",
         "test_finance_profile_persistence.py",
         "test_fiscal_profile_ui.py",
@@ -137,6 +138,18 @@
             "test_online_periods.OnlinePeriodTests.test_never_sold_listing_requires_active_status_and_creation_coverage",
             "test_antiregression_hook.AntiregressionStopHookTests"
           ],
+          "blocking": true
+        },
+        {
+          "command": ["{python}", "-m", "unittest", "-v",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_checks_saved_margin_with_the_existing_model_without_releasing_prices",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_expired_tampered_or_foreign_receipts_before_model_evaluation",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_does_not_invent_a_minimum_margin_when_the_policy_is_missing",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_parallel_checks_share_the_render_capacity_without_overlapping",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_unauthorized_or_mismatched_account_requests",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_does_not_accept_caller_margin_flags_without_saved_finance",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_saved_finance_does_not_certify_unproved_receipts",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_invalid_and_oversized_requests_without_values"],
           "blocking": true
         }
       ]
