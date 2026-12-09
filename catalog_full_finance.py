@@ -47,11 +47,26 @@ def _verified_receipt(payload, secret):
         raise QuoteGap("official_receipt_missing")
     key = hmac.new(secret.encode("utf-8"), b"catalog-full-financial-receipt-v1", hashlib.sha256).digest()
     try:
-        raw = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
+        if "receipt_payload" in payload:
+            serialized = payload["receipt_payload"]
+            if not isinstance(serialized, str) or not 0 < len(serialized) <= 128_000:
+                raise QuoteGap("official_receipt_invalid")
+            raw = serialized.encode("utf-8")
+        else:
+            raw = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
     except (TypeError, ValueError, RecursionError):
         raise QuoteGap("official_receipt_invalid") from None
     if not hmac.compare_digest(hmac.new(key, raw, hashlib.sha256).hexdigest(), signature):
         raise QuoteGap("official_receipt_signature_invalid")
+    if "receipt_payload" in payload:
+        try:
+            signed_receipt = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise QuoteGap("official_receipt_invalid") from None
+        if not isinstance(signed_receipt, dict) or signed_receipt != receipt:
+            raise QuoteGap("official_receipt_payload_mismatch")
+        # Use the authenticated representation, never the caller's numeric types.
+        receipt = signed_receipt
     if (receipt.get("schema_version") != "catalog-full-receipt/v1"
             or receipt.get("source") != "mercado_livre_live_quote"
             or receipt.get("client_id") != payload["client_id"]

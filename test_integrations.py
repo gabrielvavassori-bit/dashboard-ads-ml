@@ -1009,6 +1009,52 @@ class HTTPRouteTests(unittest.TestCase):
                 self.assertFalse(result["financial_quotes_verified"])
                 self.assertFalse(result["executed"])
 
+    def test_catalog_quote_preserves_the_signed_payload_across_numeric_json_roundtrips(self):
+        client = "catalog-quote-wire-numbers"
+        owner, _ = self._login_cookie("catalog-quote-wire-numbers@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {
+            "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
+                "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
+            }},
+        }, [])
+        envelope = self._catalog_signed_receipt(client)
+        envelope["receipt"]["receipt_quote"]["price"] = 80.0
+        envelope["receipt_signature"] = self._catalog_receipt_signature(envelope["receipt"])
+        envelope["receipt_payload"] = json.dumps(envelope["receipt"], sort_keys=True, separators=(",", ":"),
+                                                 ensure_ascii=True, allow_nan=False)
+        # An ordinary JSON/JavaScript hop preserves numeric value, not 80.0's spelling.
+        envelope["receipt"]["receipt_quote"]["price"] = 80
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(envelope).encode(), headers={"Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+        with urlopen(request, timeout=15) as response:
+            result = json.load(response)
+        self.assertTrue(result["model_check"]["evaluated"], result)
+        self.assertTrue(result["model_check"]["margin_eligible"])
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["executed"])
+
+    def test_catalog_quote_rejects_a_changed_view_of_the_opaque_signed_payload(self):
+        client = "catalog-quote-opaque-mismatch"
+        owner, _ = self._login_cookie("catalog-quote-opaque-mismatch@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {"costBySku": {"SYNTHETIC-FULL": 40}}, [])
+        envelope = self._catalog_signed_receipt(client)
+        envelope["receipt_payload"] = json.dumps(envelope["receipt"], sort_keys=True, separators=(",", ":"),
+                                                 ensure_ascii=True, allow_nan=False)
+        envelope["receipt"]["receipt_quote"]["shipping_cost"] = 0
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(envelope).encode(), headers={"Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+        with urlopen(request, timeout=15) as response:
+            result = json.load(response)
+        self.assertFalse(result["model_check"]["evaluated"])
+        self.assertIn("official_receipt_payload_mismatch", result["data_gaps"])
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["executed"])
+
     def test_catalog_quote_rejects_expired_tampered_or_foreign_receipts_before_model_evaluation(self):
         client = "catalog-quote-receipt-proof"
         owner, _ = self._login_cookie("catalog-quote-receipt-proof@example.com")

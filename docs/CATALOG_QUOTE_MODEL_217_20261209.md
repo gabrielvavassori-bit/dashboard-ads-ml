@@ -39,3 +39,11 @@ Revisões finais no delta `cf90745`/`ca3be66`: Standards sem violação document
 Suíte completa final no Python 3.12 isolado: **446 testes em 80,631 s, OK com 10 skips** de navegador por Playwright ausente. Guard amplo por `app.py`, `db.py` e `catalog_full_finance.py`: exit0. Compilação Python e verificação de diff passaram. Estes resultados não substituem o emissor real, o protocolo das duas ofertas, o teste completo MCP/Hermes ou uma prova de produção.
 
 O agente principal não deve consumir essa entrada ainda não publicada como cotação disponível. A futura integração continua subordinada à fonte central OAuth, ao orçamento de chamadas e à comprovação dos fatos na origem; a assinatura de transporte não cria outra fonte de verdade.
+
+## Interoperabilidade com o emissor do agente
+
+Nova fatia do agente `codex/catalog-receipt-217` emite, somente por opt-in da prévia existente, estimativa de tarifa/frete vinculada sem chamada adicional. Não é a estratégia de duas ofertas e não certifica estoque. O teste controlado entre os dois processos HTTP revelou RED: serialização JavaScript normalizava `80.0` em `80`, invalidando o HMAC do JSON reserializado, apesar de preservar o valor.
+
+O envelope v1 agora transporta também `receipt_payload`, o texto exato assinado. O consumidor valida seu tamanho e assinatura, exige que o objeto recebido corresponda ao objeto autenticado e usa a representação autenticada no modelo. Conteúdo divergente não é ignorado nem substituído silenciosamente; retorna `official_receipt_payload_mismatch`. Envelope legado sem texto continua com sua verificação anterior, sem fallback quando um texto inválido é fornecido.
+
+GREEN do percurso produtor HTTP sintético → normalização JSON/JavaScript → consumidor HTTP local: modelo avaliou a margem conhecida de 24%, manteve `price_quotes=[]`, `financial_quotes_verified=false` e `executed=false`; a adulteração do frete foi recusada. Dois testes HTTP novos protegem normalização e divergência, vinculados à REGRESSION-001 e ao CI existente. Este teste não passou por MCP/Hermes/Telegram e não demonstra origem ML em produção. Não houve e-mail, preço alterado ou chamada externa real. A primeira tentativa do teste negativo parou corretamente em `financial_profile_missing`; o fixture foi completado com perfil sintético para alcançar a validação do conteúdo assinado.
