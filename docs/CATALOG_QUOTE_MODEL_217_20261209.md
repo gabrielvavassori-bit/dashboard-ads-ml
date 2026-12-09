@@ -2,6 +2,57 @@
 
 Implementação parcial na branch isolada `codex/catalog-full-quote-217`. Não integra os deploys agente `39c5fa3` e Dash `9ac80e3`, não conclui a #217 e não altera preços.
 
+## Estado atual — complemento de regimes detalhados
+
+O complemento atual aceita Simples, Real e Presumido somente com entradas
+explicitas do SKU. As notas historicas abaixo sobre "somente Simples"
+descrevem a primeira fatia. MEI continua nao suportado por esse modelo;
+nao e convertido em Simples nem em imposto zero.
+
+Real/Presumido exigem base de custo gross/net, seis aliquotas informadas
+(inclusive zero explicito), UFs validas, tipo B2B/B2C, decisao DIFAL coerente
+e decisao de credito de frete. Presumido exige sua propria aliquota efetiva;
+credito de frete nao e reaproveitado nesse regime. DIFAL habilitado exige
+aliquota de destino abaixo de100 para nao dividir porzero. Creditos de
+entrada/frete exigem evidenceStatus=document_confirmed no perfil existente.
+Esse marcador e a origem DECLARADA pelo usuario, nao prova independente de
+que um documento foi auditado ou de que o credito e legalmente aplicavel.
+Nenhum dado global/legado ou aliquota historica preenche um campo ausente.
+A VM recebe apenas esses campos validados e continua executando a formula
+existente do painel, identificada pelo mesmo SHA256; sem formula fiscal Python.
+
+Quatro testes HTTP novos salvam perfis em bancos temporarios e verificam:
+Real com custo liquido sem duplicar credito do produto; Presumido sem usar
+DAS do Simples;51 variantes negativas de entradas/decisoes; credito de frete
+e cenarios DIFAL simples/dupla base. Os percentuais sao fixtures sinteticas,
+nao orientacao tributaria ou tabela fiscal nova. Proposta permanece vazia,
+financial_quotes_verified=false e executed=false em todos os casos.
+
+RED->GREEN: Real e Presumido nao eram avaliados; ambos passaram nos limites
+de margem calculados independentemente. Valores estruturados de base de
+custo/UF davam causa generica; agora produzem lacuna especifica, sem executar
+o modelo. Mutacoes apenas em memoria removendo DIFAL, forcando custo liquido
+como bruto e omitindo imposto Presumido foram detectadas:2/1/1 falhas,
+zero erros. Cada mutacao rodou em subprocesso separado; processo normal
+posterior passou4 testes em12,237s. A primeira tentativa de restauracao no
+mesmo processo terminou com HTTP400 e nao foi contada como prova de GREEN.
+Nenhum arquivo fonte foi alterado pelas mutacoes nem banco real foi usado.
+
+REGRESSION-001 e CI existente receberam os4 testes (18 alvos HTTP).
+Guard por catalog_full_finance.py passou com exit0, grupos59 e18; compilacao
+e diffcheck passaram. Suite completa/revisao/CI finais desta versao devem
+ser conferidos antes de publicar; provas anteriores nao os substituem.
+Sem nova regra fiscal, novo ID, interface de margem minima ou classeE.
+Ainda faltam cotacao das duas ofertas, prova comercial/estoque/promocao,
+competitividade, integracao Hermes e validacao real; nao ativar o fluxo
+automaticamente.
+
+O conector requerido pela skill foi agora localizado em Documentos/Skills
+e carregou os5 registries pelo MarketplaceGovernanceConnector, com trace
+local privado fora doGit. Foram consultadas as regras de identidade do
+produto-base e frete oficial antes da margem. A leitura anterior pelo
+loader canonico de8arquivos permanece registrada como fato historico.
+
 ## Modelo reaproveitado
 
 `catalog_full_finance.py` executa as funções financeiras existentes de `gerar_dashboard_ads_ml.py`, sem reproduzir as fórmulas em Python nem copiar tabelas de tarifa ou imposto. Os trechos confiáveis são selecionados por âncoras únicas, convertendo somente o escape de chaves do template, e identificados por SHA256. Alteração incompatível da interface, ausência do Node ou erro de execução mantém a saída bloqueada.
@@ -24,7 +75,7 @@ Mesmo quando o modelo calcula a margem, a resposta continua `strategy_without_va
 - Cobertura adicional: recibos vencido, adulterado e de outra conta são recusados antes do modelo. Dois HTTPs concorrentes compartilham a capacidade: o segundo informa `financial_model_busy`; o primeiro termina com o modelo real após liberar a barreira sintética no limite do subprocesso. A thread termina antes de restaurar os fixtures.
 - Dez cenários HTTP vinculados à REGRESSION-001 no manifesto local e na pipeline crítica existente. Não foi criado outro ID ou CI. A regra financeira e os contratos operacionais existentes permanecem inalterados.
 
-Consulta da skill financeira utilizou os oito registros do leitor canônico `core.knowledge_loader.load_knowledge_base`; o conector nomeado na skill continua indisponível, como já registrado. A regra central exige frete oficial do candidato antes de aprovar margem; nenhum parâmetro histórico foi aplicado automaticamente.
+Na primeira fatia, a consulta da skill financeira utilizou os oito registros do leitor canônico `core.knowledge_loader.load_knowledge_base`; o conector nomeado não havia sido localizado nos caminhos consultados. Sua localização e carga posteriores estão descritas no estado atual acima. A regra central exige frete oficial do candidato antes de aprovar margem; nenhum parâmetro histórico foi aplicado automaticamente.
 
 Não houve chamada ML, e-mail, Telegram, escrita em banco real ou novo deploy nesta fatia. Histórico Lonas e validação real da cotação continuam pendentes. Sem classe E.
 

@@ -120,6 +120,51 @@ process.stdout.write(result);
 """
 
 
+def _model_fiscal_inputs(fiscal):
+    """Forward only explicit SKU inputs; never use UI/legacy account defaults."""
+    regime = fiscal.get("taxRegime")
+    if regime == "simple":
+        return {"taxRegime": regime, "simpleTaxRate": _number(fiscal.get("simpleTaxRate"), maximum=100)}
+    if regime not in ("real", "presumed"):
+        raise QuoteGap("financial_regime_not_yet_supported")
+    values = {"taxRegime": regime}
+    if regime == "presumed":
+        values["presumedTaxRate"] = _number(fiscal.get("presumedTaxRate"), maximum=100,
+                                             gap="presumed_tax_rate_missing_or_invalid")
+    for name in ("ipiInputRate", "icmsInputRate", "pisCofinsInputRate",
+                 "ipiOutputRate", "icmsOutputRate", "pisCofinsOutputRate"):
+        values[name] = _number(fiscal.get(name), maximum=100, gap="detailed_fiscal_rate_missing_or_invalid")
+    if fiscal.get("costBasis") not in ("gross", "net"):
+        raise QuoteGap("cost_basis_missing_or_invalid")
+    values["costBasis"] = fiscal["costBasis"]
+    states = "AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO".split()
+    if fiscal.get("originState") not in states or fiscal.get("destinationState") not in states:
+        raise QuoteGap("fiscal_states_missing_or_invalid")
+    if fiscal.get("saleType") not in ("b2b", "b2c"):
+        raise QuoteGap("sale_type_missing_or_invalid")
+    if (fiscal.get("difalStatus") not in ("enabled", "disabled")
+            or type(fiscal.get("difalEnabled")) is not bool
+            or fiscal["difalEnabled"] != (fiscal["difalStatus"] == "enabled")):
+        raise QuoteGap("difal_decision_missing_or_conflicting")
+    for name in ("originState", "destinationState", "saleType", "difalEnabled"):
+        values[name] = fiscal[name]
+    if values["difalEnabled"]:
+        values["destinationIcmsRate"] = _number(fiscal.get("destinationIcmsRate"), maximum=99.999999,
+                                                gap="destination_icms_missing_or_invalid")
+    if type(fiscal.get("freightCreditEnabled")) is not bool:
+        raise QuoteGap("freight_credit_decision_missing")
+    values["freightCreditEnabled"] = fiscal["freightCreditEnabled"]
+    if values["freightCreditEnabled"] and regime != "real":
+        raise QuoteGap("freight_credit_regime_incompatible")
+    if values["freightCreditEnabled"]:
+        values["freightIcmsCreditRate"] = _number(fiscal.get("freightIcmsCreditRate"), maximum=100,
+                                                  gap="freight_credit_rate_missing_or_invalid")
+    if (any(values[name] > 0 for name in ("ipiInputRate", "icmsInputRate", "pisCofinsInputRate"))
+            or values["freightCreditEnabled"]) and fiscal.get("evidenceStatus") != "document_confirmed":
+        raise QuoteGap("purchase_credit_documentation_missing")
+    return values
+
+
 def check_receipt_margin(profile, payload, secret, render_slot):
     """Return only a margin verdict, never a price or a financial certification."""
     try:
@@ -127,15 +172,15 @@ def check_receipt_margin(profile, payload, secret, render_slot):
         sku = receipt["sku"]
         cost = _number(_sku_value(profile.get("costBySku"), sku))
         fiscal = _sku_value(profile.get("fiscalBySku"), sku)
-        if not isinstance(fiscal, dict) or fiscal.get("taxRegime") != "simple":
+        if not isinstance(fiscal, dict):
             raise QuoteGap("financial_regime_not_yet_supported")
-        tax = _number(fiscal.get("simpleTaxRate"), maximum=100)
         minimum = _number(fiscal.get("minimumMarginPercent"), maximum=100,
                           gap="minimum_margin_missing_or_invalid")
         if fiscal.get("icmsStDecision") not in {"included_in_cost", "out_of_scope"}:
             raise QuoteGap("purchase_tax_treatment_missing")
         if fiscal.get("evidenceStatus") not in {"user_informed", "document_confirmed"}:
             raise QuoteGap("financial_input_origin_missing")
+        fiscal_inputs = _model_fiscal_inputs(fiscal)
         model, revision = _existing_model()
         node = shutil.which("node")
         if not node:
@@ -144,8 +189,7 @@ def check_receipt_margin(profile, payload, secret, render_slot):
             raise QuoteGap("financial_model_busy")
         try:
             # Only the matching SKU enters the VM, not the account's cost history.
-            data = {"profile": {"costBySku": {sku: cost}, "fiscalBySku": {sku: {
-                        "taxRegime": "simple", "simpleTaxRate": tax}}},
+            data = {"profile": {"costBySku": {sku: cost}, "fiscalBySku": {sku: fiscal_inputs}},
                     "item": {"sku": sku}, "row": {"price": receipt["receipt_quote"]["price"],
                                                       "receipt_quote": receipt["receipt_quote"]}}
             process = subprocess.run([node, "--max-old-space-size=32", "-e", _NODE_RUNNER],

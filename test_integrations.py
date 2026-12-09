@@ -1050,6 +1050,174 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertFalse(blocked["model_check"]["evaluated"])
         self.assertIn("purchase_tax_treatment_missing", blocked["data_gaps"])
 
+    def test_catalog_quote_uses_saved_real_inputs_without_crediting_net_product_cost_twice(self):
+        client = "catalog-quote-real-net"
+        owner, cookie = self._login_cookie("catalog-quote-real-net@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "real", "minimumMarginPercent": 10.785,
+                  "costBasis": "net", "icmsStDecision": "included_in_cost",
+                  "evidenceStatus": "document_confirmed", "originState": "SP",
+                  "destinationState": "SP", "saleType": "b2c", "difalStatus": "disabled",
+                  "difalEnabled": False, "freightCreditEnabled": False,
+                  "ipiInputRate": 0, "icmsInputRate": 0, "pisCofinsInputRate": 9.25,
+                  "ipiOutputRate": 0, "icmsOutputRate": 12, "pisCofinsOutputRate": 9.25}
+
+        def post(path, body, headers):
+            request = Request(self.base_url + path, method="POST", data=json.dumps(body).encode(),
+                              headers={"Content-Type": "application/json", **headers})
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+
+        saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                     "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
+                     {"Cookie": cookie})
+        # Synthetic, independently worked scenario: receipt64; output ICMS9.60;
+        # PIS/COFINS6.512 less commission credit0.74. Profit8.628 =10.785%.
+        # Net product cost40 cannot generate another product credit3.70.
+        for minimum, eligible in ((10.785, True), (10.786, False)):
+            if minimum != 10.785:
+                saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                             "expectedFiscal": saved["profile"]["fiscalBySku"]["SYNTHETIC-FULL"],
+                             "fiscalPatch": {"minimumMarginPercent": minimum}}]}, {"Cookie": cookie})
+            result = post("/internal/catalog-full/quote", self._catalog_signed_receipt(client),
+                          {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+            with self.subTest(minimum=minimum):
+                self.assertTrue(result["model_check"]["evaluated"], result)
+                self.assertEqual(result["model_check"]["margin_eligible"], eligible)
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_uses_explicit_presumed_rate_without_reusing_simple_or_real_defaults(self):
+        client = "catalog-quote-presumed"
+        owner, cookie = self._login_cookie("catalog-quote-presumed@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "presumed", "minimumMarginPercent": 25,
+                  "costBasis": "gross", "icmsStDecision": "out_of_scope",
+                  "evidenceStatus": "user_informed", "originState": "SP",
+                  "destinationState": "SP", "saleType": "b2c", "difalStatus": "disabled",
+                  "difalEnabled": False, "freightCreditEnabled": False,
+                  "ipiInputRate": 0, "icmsInputRate": 0, "pisCofinsInputRate": 0,
+                  "ipiOutputRate": 0, "icmsOutputRate": 0, "pisCofinsOutputRate": 0,
+                  "presumedTaxRate": 5, "simpleTaxRate": 90}
+
+        def post(path, body, headers):
+            request = Request(self.base_url + path, method="POST", data=json.dumps(body).encode(),
+                              headers={"Content-Type": "application/json", **headers})
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+
+        saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                     "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
+                     {"Cookie": cookie})
+        # Explicit synthetic rate5%; 64 - 40 - 4 =20, i.e.25%.
+        for minimum, eligible in ((25, True), (25.01, False)):
+            if minimum != 25:
+                saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                             "expectedFiscal": saved["profile"]["fiscalBySku"]["SYNTHETIC-FULL"],
+                             "fiscalPatch": {"minimumMarginPercent": minimum}}]}, {"Cookie": cookie})
+            result = post("/internal/catalog-full/quote", self._catalog_signed_receipt(client),
+                          {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+            with self.subTest(minimum=minimum):
+                self.assertTrue(result["model_check"]["evaluated"], result)
+                self.assertEqual(result["model_check"]["margin_eligible"], eligible)
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_detailed_profiles_keep_unknown_rates_and_credit_decisions_blocked(self):
+        client = "catalog-quote-fiscal-gaps"
+        owner, cookie = self._login_cookie("catalog-quote-fiscal-gaps@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        base = {"taxRegime": "real", "minimumMarginPercent": 10.785,
+                "costBasis": "net", "icmsStDecision": "included_in_cost",
+                "evidenceStatus": "document_confirmed", "originState": "SP",
+                "destinationState": "SP", "saleType": "b2c", "difalStatus": "disabled",
+                "difalEnabled": False, "freightCreditEnabled": False,
+                "ipiInputRate": 0, "icmsInputRate": 0, "pisCofinsInputRate": 9.25,
+                "ipiOutputRate": 0, "icmsOutputRate": 12, "pisCofinsOutputRate": 9.25}
+
+        def post(path, body, headers):
+            request = Request(self.base_url + path, method="POST", data=json.dumps(body).encode(),
+                              headers={"Content-Type": "application/json", **headers})
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+
+        saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                     "cost": 40, "expectedCost": None, "fiscal": base, "expectedFiscal": None}]},
+                     {"Cookie": cookie})
+        cases = [({"taxRegime": "mei"}, "financial_regime_not_yet_supported"),
+                 ({"costBasis": None}, "cost_basis_missing_or_invalid"),
+                 ({"costBasis": {"value": "net"}}, "cost_basis_missing_or_invalid"),
+                 ({"originState": ["SP"]}, "fiscal_states_missing_or_invalid"),
+                 ({"destinationState": "XX"}, "fiscal_states_missing_or_invalid"),
+                 ({"saleType": None}, "sale_type_missing_or_invalid"),
+                 ({"difalStatus": "unknown", "difalEnabled": None}, "difal_decision_missing_or_conflicting"),
+                 ({"difalStatus": "enabled"}, "difal_decision_missing_or_conflicting"),
+                 ({"difalStatus": "enabled", "difalEnabled": True}, "destination_icms_missing_or_invalid"),
+                 ({"difalStatus": "enabled", "difalEnabled": True, "destinationIcmsRate": 100},
+                  "destination_icms_missing_or_invalid"),
+                 ({"freightCreditEnabled": None}, "freight_credit_decision_missing"),
+                 ({"freightCreditEnabled": True}, "freight_credit_rate_missing_or_invalid"),
+                 ({"evidenceStatus": "user_informed"}, "purchase_credit_documentation_missing"),
+                 ({"taxRegime": "presumed"}, "presumed_tax_rate_missing_or_invalid"),
+                 ({"taxRegime": "presumed", "presumedTaxRate": 5, "freightCreditEnabled": True},
+                  "freight_credit_regime_incompatible")]
+        for field in ("ipiInputRate", "icmsInputRate", "pisCofinsInputRate",
+                      "ipiOutputRate", "icmsOutputRate", "pisCofinsOutputRate"):
+            cases.extend(({field: value}, "detailed_fiscal_rate_missing_or_invalid")
+                         for value in (None, True, "9.25", -1, 101, 10 ** 400))
+        for changes, gap in cases:
+            with self.subTest(changes=changes):
+                saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                             "expectedFiscal": saved["profile"]["fiscalBySku"]["SYNTHETIC-FULL"],
+                             "fiscal": {**base, **changes}}]}, {"Cookie": cookie})
+                result = post("/internal/catalog-full/quote", self._catalog_signed_receipt(client),
+                              {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                self.assertFalse(result["model_check"]["evaluated"])
+                self.assertIn(gap, result["data_gaps"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_keeps_saved_freight_credits_and_difal_in_the_existing_model(self):
+        client = "catalog-quote-real-difal"
+        owner, cookie = self._login_cookie("catalog-quote-real-difal@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        base = {"taxRegime": "real", "costBasis": "gross", "icmsStDecision": "included_in_cost",
+                "evidenceStatus": "document_confirmed", "originState": "SP", "saleType": "b2c",
+                "difalStatus": "enabled", "difalEnabled": True, "destinationIcmsRate": 18,
+                "freightCreditEnabled": True, "freightIcmsCreditRate": 12,
+                "ipiInputRate": 5, "icmsInputRate": 12, "pisCofinsInputRate": 9.25,
+                "ipiOutputRate": 0, "icmsOutputRate": 12, "pisCofinsOutputRate": 9.25}
+        saved_fiscal = None
+        # Worked synthetic scenarios, not legal tax determinations. Gross cost40:
+        # net ICMS3.84 + net PIS1.332 = tax5.172. Profit before DIFAL18.828.
+        # RJ single-base DIFAL4.80 => margin17.535%; GO existing double-base
+        # scenario DIFAL5.853658536585... => margin16.217926829268...%.
+        for state, threshold in (("RJ", 17.535), ("GO", 16.217926)):
+            for minimum, eligible in ((threshold, True), (threshold + .000001, False)):
+                with self.subTest(destination=state, minimum=minimum):
+                    fiscal = {**base, "destinationState": state, "minimumMarginPercent": minimum}
+                    body = {"skuChanges": [{"sku": "SYNTHETIC-FULL", "cost": 40,
+                            "expectedCost": None if saved_fiscal is None else 40,
+                            "fiscal": fiscal, "expectedFiscal": saved_fiscal}]}
+                    request = Request(self.base_url + "/api/finance-profile", method="POST",
+                                      data=json.dumps(body).encode(),
+                                      headers={"Content-Type": "application/json", "Cookie": cookie})
+                    with urlopen(request, timeout=15) as response:
+                        saved_fiscal = json.load(response)["profile"]["fiscalBySku"]["SYNTHETIC-FULL"]
+                    request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                                      data=json.dumps(self._catalog_signed_receipt(client)).encode(),
+                                      headers={"Content-Type": "application/json",
+                                               "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                    with urlopen(request, timeout=15) as response:
+                        result = json.load(response)
+                    self.assertTrue(result["model_check"]["evaluated"], result)
+                    self.assertEqual(result["model_check"]["margin_eligible"], eligible)
+                    self.assertEqual(result["price_quotes"], [])
+                    self.assertFalse(result["financial_quotes_verified"])
+                    self.assertFalse(result["executed"])
+
     def test_finance_profile_rejects_overflowing_costs_without_saving_or_server_errors(self):
         client = "catalog-profile-cost-bounds"
         owner, cookie = self._login_cookie("catalog-profile-cost-bounds@example.com")
