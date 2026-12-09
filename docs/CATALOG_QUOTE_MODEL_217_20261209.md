@@ -77,6 +77,14 @@ sem novoID ou mudanca na identidade da regra. Suite completa, guard e revisao
 deste complemento devem ter evidencias proprias; resultados anteriores nao
 certificam esta alteracao. Nao foi publicado em producao.
 
+Prova local posterior no codigo432ab6f: suite completa455testes em126,325s
+OK; guard por app.py/catalog_full_finance.py exit0; pycompile/diffcheckOK.
+Mutacao apenas em memoria tornando a revisao do perfil constante provocou
+as duas falhas esperadas (custo/imposto), zero erros; outroSKU permaneceu
+aceito. Processo normal novo passou o teste com3subcasos em2,682s.
+Catalogo central passou2testes em0,100s;19alvos unicos e comandos iguais
+ao manifesto local. CI e revisao final devem ser conferidos pelo HEAD.
+
 ## Isolamento da suite — causa do HTTP 400 e prova posterior
 
 A descoberta completa importava db antes de configurar DATA_DIR neste
