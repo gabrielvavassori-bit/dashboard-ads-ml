@@ -4653,7 +4653,7 @@ class Handler(BaseHTTPRequestHandler):
             if (not isinstance(client_id, str) or not client_id or len(client_id) > 120
                     or not isinstance(seller_id, str) or not seller_id.isascii() or not seller_id.isdigit()):
                 raise ValueError("invalid_account_identity")
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             self.close_connection = True
             _send_json(self, {"ok": False, "error": "invalid_quote_request"}, 400, private=True)
             return

@@ -973,6 +973,7 @@ class HTTPRouteTests(unittest.TestCase):
 
     def test_catalog_quote_rejects_invalid_and_oversized_requests_without_values(self):
         for raw in (b"null", b"[]", b"{", b"{}", b" " * 128_001,
+                    b'{"nested":' + b'[' * 40_000 + b'0' + b']' * 40_000 + b'}',
                     b'{"client_id":"synthetic","seller_id":42}'):
             with self.subTest(body_length=len(raw)):
                 request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",

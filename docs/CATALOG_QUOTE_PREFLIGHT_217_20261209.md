@@ -17,3 +17,9 @@ Todos usam o servidor HTTP real local e SQLite temporário da suíte, seller42 e
 Ainda faltam o produtor server-side que reutiliza o modelo financeiro existente, prova dos recibos comerciais e fiscais, pisos/margens informados, competitividade, expiração e revalidação por estoque/promoção/perfil. Proposta válida condicionada e teste HTTP→MCP/Hermes completos NÃO foram comprovados por estes quatro casos. Não publicar esta entrada como cotação funcional nem promover classeE. Nenhuma fórmula alternativa foi criada.
 
 O conector marketplace_governance_connector.py citado pela skill financeira não foi localizado. A leitura das regras utilizou o leitor canônico core.knowledge_loader.load_knowledge_base do Governance, sem criar outra fonte de regras. Frete real por candidato prevalece sobre estimativas; parâmetros fiscais ausentes não viram zero.
+
+## Revisão e reforço da entrada
+
+A revisão de especificação reproduziu erro500 com JSON excessivamente aninhado, embora abaixo do limite de bytes. Novo caso HTTP de80012bytes falhou RED(500em vez de400); o handler passou a tratar RecursionError como requisição inválida, sem devolver traceback. GREEN: quatro testes passaram em1,575s noPython3.12 isolado. Não houve alteração no parser global ou nas demais rotas.
+
+O guard financeiro selecionou REGRESSION104/096/001/005/006/007/028/089 e terminou exit0 antes desse reforço. A primeira suíte completa desta branch executou440testes/64,792s e NÃO passou: um erroWinError10053 na rota legada de autenticação promocional, com10skips por Playwright ausente. O caso legado isolado passou em1,215s. A revisão de padrões também observou reset intermitente em um teste de autorização novo noPython3.14; repetição isolada passou. Não se atribuiu causa raiz nem se alterou produção com base nessas hipóteses. Uma repetição completa será registrada separadamente, preservando esta falha como evidência.
