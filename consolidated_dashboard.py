@@ -110,6 +110,9 @@ def project_account(account, dashboard):
     return {
         "id": int(account["id"]), "label": str(label), "client_id": str(account["client_id"]),
         "period": exact_period,
+        "previous_summary": {key: metric.get("previous") for key, metric in
+                             (dashboard.get("periodComparison", {}).get("metrics") or {}).items()
+                             if isinstance(metric, dict) and metric.get("status") in {"available", "zero_baseline"}},
         "complete": certified,
         "kpis": {key: dashboard.get("kpis", {}).get(key) for key in
                  (*SUM_FIELDS, "products", "organicRevenue", "returnsAmount", "returnsAvailable",
@@ -469,6 +472,15 @@ def render(accounts, selected_ids, period, projections, failures, view="hibrida"
             escape(str(a["official_store"] or a["nickname"] or a["client_id"])),
             escape(str(a["client_id"]))) for a in accounts)
     warning = ""
+    paired = period.get("certifiedComparison") or {}
+    if paired.get("served_certified"):
+        end = date.fromisoformat(paired["requested"]["primary"]["date_to"]).strftime("%d/%m")
+        served_end = date.fromisoformat(period["dateTo"]).strftime("%d/%m")
+        message = {"processing": f"Dados de {end} em processamento.",
+                   "late": f"Dados de {end} com atualização atrasada.",
+                   "failure": f"Não foi possível concluir os dados de {end}.",
+                   "ready": "Períodos certificados atualizados."}[paired["state"]]
+        warning = '<div class="alert" data-certification-status>{} Exibindo dados certificados até {}.</div>'.format(escape(message), served_end)
     if not overall_complete:
         names = ", ".join(escape(name) for name in failures)
         reasons = ", ".join(result["reconciliation_issues"]) if result and result["reconciliation_issues"] else ""
@@ -577,7 +589,9 @@ def render(accounts, selected_ids, period, projections, failures, view="hibrida"
         item_data = json.dumps(roots, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
         table += '<script type="application/json" id="consolidated-items">{}</script>'.format(item_data)
         table += '<script type="application/json" id="consolidated-period">{}</script>'.format(
-            json.dumps({"dateFrom": period["dateFrom"], "dateTo": period["dateTo"]}))
+            json.dumps({"dateFrom": period["dateFrom"], "dateTo": period["dateTo"],
+                        **({"publications": {key: selection["served"]["publication_id"] for key, selection in paired["accounts"].items()},
+                            "days": (date.fromisoformat(period["dateTo"]) - date.fromisoformat(period["dateFrom"])).days + 1} if paired else {})}))
         table += '<div class="detail-backdrop" id="detail-backdrop" hidden><section class="detail-modal" role="dialog" aria-modal="true" aria-labelledby="detail-title"><header><div><h2 id="detail-title"></h2><small id="detail-account"></small></div><button type="button" id="detail-close" aria-label="Fechar">×</button></header><div class="detail-content"><div class="detail-summary" id="detail-summary"></div><section class="panel"><div class="panel-head"><div><h3>Desempenho diário do produto</h3><div id="detail-status">Selecione um produto.</div></div><div class="chart-modes" id="detail-chart-modes"></div></div><div class="chart-shell"><div class="detail-chart" id="detail-chart"></div><div class="chart-tooltip" id="detail-tooltip" hidden></div></div></section></div></section></div>'
     css = '''<style>
     body{background:#f5f7fb;color:#101828}main{max-width:1440px;margin:0 auto;padding:20px 16px;background:transparent;border:0;border-radius:0;box-shadow:none}
@@ -662,12 +676,13 @@ def render(accounts, selected_ids, period, projections, failures, view="hibrida"
         try{
           var payloads=new Array(chunks.length),next=0;
           async function worker(){while(next<chunks.length){var index=next++,part=chunks[index],qs=new URLSearchParams({account_id:String(part.account_id),codes:part.codes.join(','),date_from:from,date_to:to}),controller=new AbortController(),timer=setTimeout(function(){controller.abort()},60000);
+            var publication=period.publications&&period.publications[String(part.account_id)];if(publication){qs.set('publication_id',publication);qs.set('days',String(period.days))}
             try{var response=await fetch('/online/consolidado/item-daily?'+qs,{credentials:'same-origin',signal:controller.signal}),data=await response.json();payloads[index]={...part,http:response.status,data:data}}
             catch(error){payloads[index]={...part,http:0,data:{ok:false,error:error.name==='AbortError'?'timeout':'falha_de_rede_ou_resposta_invalida'}}}
             finally{clearTimeout(timer)}}}
           await Promise.all([worker(),worker()]);
           if(requestId!==detailRequestId)return;
-          var failed=payloads.find(function(part){return part.http<200||part.http>=300||part.data.ok!==true});if(failed){status.textContent='Série diária N/D: conta '+failed.account_id+'; '+(failed.http?'HTTP '+failed.http:'sem resposta HTTP')+'; motivo '+(failed.data.error||'resposta indisponível')+'; trace '+(failed.data.trace_id||'sem trace')+'. Nenhum zero foi inventado.';return}
+          var failed=payloads.find(function(part){return part.http<200||part.http>=300||part.data.ok!==true||(period.publications&&part.data.comparison_publication_id!==period.publications[String(part.account_id)])});if(failed){status.textContent='Série diária N/D: conta '+failed.account_id+'; '+(failed.http?'HTTP '+failed.http:'sem resposta HTTP')+'; motivo '+(failed.data.error||'resposta indisponível')+'; trace '+(failed.data.trace_id||'sem trace')+'. Nenhum zero foi inventado.';return}
           var first=new Date(from+'T12:00:00Z'),last=new Date(to+'T12:00:00Z'),rows=[];
           for(var day=new Date(first);day<=last;day.setUTCDate(day.getUTCDate()+1))rows.push({date:day.toISOString().slice(0,10),revenue:0,adsRevenue:0,investment:0,units:0,orders:0});
           var salesIssue='',adsIssue='';
@@ -739,11 +754,13 @@ def render(accounts, selected_ids, period, projections, failures, view="hibrida"
     comparison_script = ''
     if overall_complete:
         comparison_data = json.dumps({"accounts": sorted(selected_ids), "period": period,
-                                      "current": result["sums"]}, separators=(",", ":")).replace("<", "\\u003c")
+                                      "current": result["sums"],
+                                      "previous": {str(a["id"]): a["previous_summary"] for a in projections} if paired else None}, separators=(",", ":")).replace("<", "\\u003c")
         comparison_script = '''<script type="application/json" id="comparison-request">{}</script><script>
         (async function(){{var source=document.getElementById('comparison-request');if(!source)return;
           var config=JSON.parse(source.textContent), previous=new Array(config.accounts.length), next=0;
           async function loadPrevious(id){{
+            if(config.previous)return config.previous[String(id)]||null;
             var qs=new URLSearchParams({{account_id:String(id),period:config.period.mode||'30d',date_from:config.period.dateFrom,date_to:config.period.dateTo}});
             for(var attempt=0;attempt<2;attempt++){{
               var controller=new AbortController(),timer=setTimeout(function(){{controller.abort()}},60000);
@@ -779,4 +796,8 @@ def render(accounts, selected_ids, period, projections, failures, view="hibrida"
             element.textContent=(change>=0?'▲ +':'▼ ')+change.toLocaleString('pt-BR',{{maximumFractionDigits:1}})+'% vs. período anterior';
           }});
         }})();</script>'''.format(comparison_data)
-    return _layout("Visão consolidada", body + warning + cards + reconciliation + chart + table + script + comparison_script, css)
+    watch = ''
+    if paired and overall_complete:
+        from certified_comparison_ui import consolidated_watch
+        watch = consolidated_watch(paired, period["mode"])
+    return _layout("Visão consolidada", body + warning + cards + reconciliation + chart + table + script + comparison_script + watch, css)

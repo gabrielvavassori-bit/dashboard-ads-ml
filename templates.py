@@ -614,6 +614,7 @@ def render_admin_users(users, query: str = "", info: str = "", recovery_view: di
                 ml_account_actions.append(f'''
                 <div style="border:1px solid #d9e1ec;border-radius:8px;padding:6px 8px">
                   <div style="font-size:11px;color:#475467"><b>{_html.escape(str(account_label))}</b>{' · ' + _html.escape(str(account_detail)) if account_detail and account_detail != account_label else ''}</div>
+                  <a href="/admin/retention-preview?account_id={int(account['id'])}" style="font-size:11px">Prévia de armazenamento (somente leitura)</a>
                   <form method="post" action="/admin/users/{u['id']}/impersonate">
                     <input type="hidden" name="account_id" value="{int(account['id'])}">
                     <input type="hidden" name="return_to" value="/online?confirmed=1">

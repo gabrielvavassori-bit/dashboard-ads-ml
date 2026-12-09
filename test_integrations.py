@@ -953,6 +953,24 @@ class HTTPRouteTests(unittest.TestCase):
             conn.execute("DELETE FROM self_signup_tokens")
         finally:
             conn.close()
+        class UnavailableAgent(BaseHTTPRequestHandler):
+            def do_GET(self):
+                raw = b'{"ok":false,"error":"synthetic_upstream_unavailable"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args):
+                pass
+
+        # Unconfigured HTTP fixtures must never reach the production agent.
+        cls.agent = ThreadingHTTPServer(("127.0.0.1", 0), UnavailableAgent)
+        cls.agent_thread = threading.Thread(target=cls.agent.serve_forever, daemon=True)
+        cls.agent_thread.start()
+        cls.agent_base_patch = patch.object(app, "AGENTE_ML_BASE_URL", f"http://127.0.0.1:{cls.agent.server_port}")
+        cls.agent_base_patch.start()
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.base_url = f"http://127.0.0.1:{cls.server.server_port}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -963,6 +981,10 @@ class HTTPRouteTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=3)
+        cls.agent_base_patch.stop()
+        cls.agent.shutdown()
+        cls.agent.server_close()
+        cls.agent_thread.join(timeout=3)
 
     def setUp(self):
         self._governance_rule_loader = patch.object(
@@ -2021,6 +2043,427 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertIsNone(data)
         self.assertTrue(message.startswith(app.ONLINE_CACHE_INTEGRITY_PREFIX))
         self.assertIn("vendas não estão completas", message)
+
+    def test_consolidated_readiness_selects_a_common_historical_cutoff_without_loading_values(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("common-cutoff@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        first = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", slot_number=1)
+        second = db.upsert_user_ml_link(user_id, client_id="cliente-ahead", slot_number=2)
+        with certified_agent() as agent:
+            old_ahead = deepcopy(agent.selection)
+            old_ahead["client_id"] = "cliente-ahead"
+            old_ahead["served"]["publication_id"] = "2" * 24
+            old_ahead["state"] = "held"
+            current_ahead = deepcopy(old_ahead)
+            current_ahead.update(requested_ready=True, state="ready")
+            current_ahead["served"]["publication_id"] = "3" * 24
+            for role in ("primary", "comparison"):
+                current_ahead["served"][role].update(current_ahead["requested"][role])
+            agent.selections[("cliente-ahead", "")] = current_ahead
+            agent.selections[("cliente-ahead", "2026-12-06")] = old_ahead
+            query = urlencode({"period": "30d", "account_id": [first, second]}, doseq=True)
+            with urlopen(Request(f"{self.base_url}/online/consolidado/comparison-readiness?{query}",
+                                 headers={"Cookie": cookie}), timeout=10) as response:
+                payload = json.loads(response.read())
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertTrue(payload["served_certified"])
+            self.assertEqual(payload["served"]["primary"]["date_to"], "2026-12-06")
+            self.assertEqual(payload["requested"]["primary"]["date_to"], "2026-12-07")
+            self.assertEqual(payload["accounts"][str(second)]["served"]["publication_id"], "2" * 24)
+            self.assertFalse(payload["requested_ready"])
+            self.assertFalse(payload["financial_values_included"])
+            self.assertTrue(all(path == "/internal/dash-ads/certified-comparison" for path, _ in agent.seen))
+
+    def test_consolidated_readiness_does_not_substitute_an_ahead_pair_or_a_foreign_account(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("common-cutoff-invalid@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        first = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", slot_number=1)
+        second = db.upsert_user_ml_link(user_id, client_id="cliente-ahead", slot_number=2)
+        other, _ = self._login_cookie("common-cutoff-foreign@example.com")
+        foreign = db.upsert_user_ml_link(other, client_id="cliente-foreign", slot_number=1)
+        with certified_agent() as agent:
+            ahead = deepcopy(agent.selection)
+            ahead.update(client_id="cliente-ahead", state="ready", requested_ready=True)
+            for role in ("primary", "comparison"):
+                ahead["served"][role].update(ahead["requested"][role])
+            agent.selections[("cliente-ahead", "")] = ahead
+            # A broken provider ignores 'before': it must not enter the total.
+            agent.selections[("cliente-ahead", "2026-12-06")] = ahead
+            query = urlencode({"period": "30d", "account_id": [first, second]}, doseq=True)
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(f"{self.base_url}/online/consolidado/comparison-readiness?account_id={foreign}",
+                                headers={"Cookie": cookie}), timeout=10)
+            self.assertEqual(denied.exception.code, 403)
+            denied.exception.close()
+            self.assertEqual(agent.seen, [])
+            with urlopen(Request(f"{self.base_url}/online/consolidado/comparison-readiness?{query}",
+                                 headers={"Cookie": cookie}), timeout=10) as response:
+                payload = json.loads(response.read())
+                self.assertEqual(response.status, 202)
+            self.assertFalse(payload["served_certified"])
+            self.assertIsNone(payload["served"])
+            self.assertEqual(payload["accounts"], {})
+            self.assertFalse(payload["financial_values_included"])
+
+    def test_admin_retention_view_refuses_another_account_or_a_mutating_or_inconsistent_response(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent
+        user_id, _ = self._login_cookie("retention-invalid@example.com")
+        account = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            valid = {"ok": True, "read_only": True, "deletion_enabled": False, "client_id": agent.client,
+                     "policy_id": "dash-ads-preserve-evidence-preview-v1", "proposal_id": "a" * 64,
+                     "scan_complete": True, "content_checks_complete": True, "proposed_count": 0,
+                     "proposed_logical_bytes": 0, "items": []}
+            cookie = self._admin_cookie()
+            for change in ({"client_id": "foreign"}, {"deletion_enabled": True}, {"proposed_count": 1},
+                           {"items": [{"path": "../../external-private", "classification": "protected", "size_bytes": 1}]},
+                           {"proposed_count": 1, "proposed_logical_bytes": 1,
+                            "items": [{"path": "dash-ads-cache/.sales_by_item.json.999.1.tmp", "classification": "candidate",
+                                       "size_bytes": 1, "selected_for_proposal": True, "sha256": "b" * 64}]},
+                           *({"proposed_count": 1, "proposed_logical_bytes": 1,
+                              "items": [{"path": "dash-ads-cache/.sales_by_item.json.999.1.tmp", "classification": "candidate",
+                                         "size_bytes": 1, "selected_for_proposal": True, "sha256": "b" * 64,
+                                         "source_path": "dash-ads-cache/sales_by_item.json", "reason": "stale_atomic_duplicate", **bad}]}
+                             for bad in ({"path": None}, {"path": "agente.db", "reason": "canonical_sql"},
+                                         {"source_path": "foreign-client/private-secret.json"},
+                                         {"path": "dash-ads-cache/unique.json"}, {"reason": "unknown"}))):
+                agent.responses["/internal/dash-ads/retention-preview"] = {**deepcopy(valid), **change}
+                with self.assertRaises(HTTPError) as rejected:
+                    urlopen(Request(f"{self.base_url}/admin/retention-preview?account_id={account}",
+                                    headers={"Cookie": cookie}), timeout=10)
+                self.assertEqual(rejected.exception.code, 503)
+                body = rejected.exception.read().decode()
+                rejected.exception.close()
+                self.assertNotIn("external-private", body)
+                self.assertNotIn("<table>", body)
+
+    def test_admin_can_inspect_retention_proposal_without_enabling_deletion_or_leaking_source_fields(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("retention-view@example.com")
+        account = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            agent.responses["/internal/dash-ads/retention-preview"] = {
+                "ok": True, "read_only": True, "deletion_enabled": False, "client_id": agent.client,
+                "policy_id": "dash-ads-preserve-evidence-preview-v1", "proposal_id": "a" * 64,
+                "scan_complete": False, "content_checks_complete": True,
+                "proposed_count": 1, "proposed_logical_bytes": 10,
+                "access_token": "must-not-be-rendered",
+                "items": [
+                    {"path": "dash-ads-cache/.sales_by_item.json.999.1.tmp", "size_bytes": 10,
+                     "classification": "candidate", "reason": "stale_atomic_duplicate", "selected_for_proposal": True,
+                     "source_path": "dash-ads-cache/sales_by_item.json", "sha256": "b" * 64},
+                    {"path": "agente.db", "size_bytes": 2048, "classification": "protected", "reason": "canonical_sql"},
+                ],
+            }
+            path = f"{self.base_url}/admin/retention-preview?account_id={account}"
+            with self.assertRaises(HTTPError) as denied:
+                self._no_redirect_opener().open(Request(path, headers={"Cookie": cookie}), timeout=10)
+            self.assertEqual(denied.exception.code, 302)
+            denied.exception.close()
+            self.assertEqual(agent.seen, [])
+            with urlopen(Request(path, headers={"Cookie": self._admin_cookie()}), timeout=10) as response:
+                body = response.read().decode()
+            self.assertIn("Prévia de retenção", body)
+            self.assertIn("Nenhum arquivo foi excluído", body)
+            self.assertIn("Inventário parcial", body)
+            self.assertIn("agente.db", body)
+            self.assertIn("10 bytes", body)
+            self.assertNotIn("must-not-be-rendered", body)
+            self.assertEqual(agent.seen, [("/internal/dash-ads/retention-preview", {"client_id": [agent.client]})])
+
+    def test_consolidated_page_keeps_accounts_and_previous_summary_on_the_common_certified_cutoff(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent, add_certified_account
+        user_id, cookie = self._login_cookie("common-page@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        first = db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", nickname="Loja A", slot_number=1)
+        second = db.upsert_user_ml_link(user_id, client_id="cliente-ahead", advertiser_id="123", nickname="Loja B", slot_number=2)
+        with certified_agent() as agent:
+            old = add_certified_account(agent, "cliente-ahead", "2" * 24)
+            agent.selections[("cliente-ahead", "2026-12-06")] = deepcopy(old)
+            old.update(requested_ready=True, state="ready")
+            old["served"]["publication_id"] = "3" * 24
+            for role in ("primary", "comparison"):
+                old["served"][role].update(old["requested"][role])
+            with urlopen(Request(f"{self.base_url}/online/consolidado", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            self.assertIn("Dados de 07/12 em processamento", body)
+            config = json.loads(re.search(r'id="comparison-request">(.*?)</script>', body, re.S).group(1))
+            self.assertEqual(config["current"]["revenue"], 600)
+            self.assertEqual(config["current"]["investment"], 60)
+            self.assertEqual(config["period"]["dateTo"], "2026-12-06")
+            self.assertEqual(config["previous"][str(first)]["revenue"], 150)
+            self.assertEqual(config["previous"][str(second)]["revenue"], 150)
+            chart = json.loads(re.search(r'id="consolidated-daily">(.*?)</script>', body, re.S).group(1))
+            self.assertEqual(sum(row["revenue"] for row in chart), 600)
+            script = re.search(r'id="comparison-request">.*?</script><script>(.*?)</script>', body, re.S).group(1)
+            probe = "const vm=require('node:vm');let fetches=0;const revenue={dataset:{metric:'revenue'},textContent:'N/D'},returns={dataset:{metric:'returnsAmount'},textContent:'N/D'};"
+            probe += "const sandbox={document:{getElementById:()=>({textContent:" + json.dumps(json.dumps(config)) + "}),querySelectorAll:()=>[revenue,returns]},"
+            probe += "URLSearchParams,AbortController,setTimeout,clearTimeout,fetch:async()=>{fetches++;throw Error('Unexpected live comparison read')}};"
+            probe += "vm.runInNewContext(" + json.dumps(script) + ",sandbox);setImmediate(()=>console.log(JSON.stringify({revenue:revenue.textContent,returns:returns.textContent,fetches})));"
+            result = subprocess.run(["node"], input=probe, text=True, encoding="utf-8", capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            visible = json.loads(result.stdout)
+            self.assertIn("100%", visible["revenue"])
+            self.assertEqual(visible["returns"], "N/D")
+            self.assertEqual(visible["fetches"], 0)
+            self.assertFalse(any(path.endswith(("/operational-cache", "/sales-daily", "/ads-daily")) for path, _ in agent.seen))
+
+    def test_consolidated_detail_remains_on_its_account_publication_after_the_account_advances(self):
+        from comparison_http_fixture import certified_agent, add_certified_account
+        user_id, cookie = self._login_cookie("common-detail@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        second = db.upsert_user_ml_link(user_id, client_id="cliente-second", advertiser_id="123", slot_number=2)
+        with certified_agent() as agent:
+            old = add_certified_account(agent, "cliente-second", "2" * 24)
+            with urlopen(Request(f"{self.base_url}/online/consolidado", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            period = json.loads(re.search(r'id="consolidated-period">(.*?)</script>', body, re.S).group(1))
+            self.assertIn("publications", period)
+            self.assertEqual(period["publications"][str(second)], "2" * 24)
+            old["served"]["publication_id"] = "3" * 24
+            query = urlencode(dict(account_id=second, codes="MLB1", date_from=period["dateFrom"],
+                                   date_to=period["dateTo"], days=30, publication_id=period["publications"][str(second)]))
+            with urlopen(Request(f"{self.base_url}/online/consolidado/item-daily?{query}",
+                                 headers={"Cookie": cookie}), timeout=10) as response:
+                payload = json.loads(response.read())
+            self.assertEqual(payload["comparison_publication_id"], "2" * 24)
+            self.assertEqual(sum(row["revenue"] for row in payload["series"]["MLB1"]), 300)
+            self.assertFalse(any(path.endswith(("/sales-daily", "/ads-daily")) for path, _ in agent.seen))
+
+    def test_consolidated_browser_advances_only_when_all_selected_accounts_share_the_new_cutoff(self):
+        from copy import deepcopy
+        from comparison_http_fixture import certified_agent, add_certified_account
+        user_id, cookie = self._login_cookie("common-watch@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        db.upsert_user_ml_link(user_id, client_id="cliente-second", advertiser_id="123", slot_number=2)
+        with certified_agent() as agent:
+            second = add_certified_account(agent, "cliente-second", "2" * 24)
+            agent.selections[(agent.client, "2026-12-06")] = deepcopy(agent.selection)
+            with urlopen(Request(f"{self.base_url}/online/consolidado", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            watch = re.search(r'<script data-certified-consolidated-watch>(.*?)</script>', body, re.S)
+            self.assertIsNotNone(watch)
+            config = re.search(r'id="certified-consolidated-selection">(.*?)</script>', body, re.S).group(1)
+            for selection, publication, expected in ((agent.selection, "3" * 24, 0), (second, "4" * 24, 1)):
+                selection.update(state="ready", requested_ready=True)
+                selection["served"]["publication_id"] = publication
+                for role in ("primary", "comparison"):
+                    selection["served"][role].update(selection["requested"][role])
+                probe = "const vm=require('node:vm');const jobs=[];let reloads=0;const notice={textContent:''};"
+                probe += "const sandbox={document:{visibilityState:'visible',getElementById:()=>({textContent:" + json.dumps(config) + "}),querySelector:()=>notice},"
+                probe += "window:{location:{reload:()=>reloads++}},URLSearchParams,AbortController,clearTimeout,setTimeout:(fn,ms)=>ms===60000?(jobs.push(fn),0):setTimeout(fn,ms),"
+                probe += "fetch:(path,opts)=>fetch(" + json.dumps(self.base_url) + "+path,{...opts,headers:{Cookie:" + json.dumps(cookie) + "}})};"
+                probe += "vm.runInNewContext(" + json.dumps(watch.group(1)) + ",sandbox);"
+                probe += "(async()=>{await jobs.shift()();console.log(JSON.stringify({reloads}));})().catch(e=>{console.error(e);process.exitCode=1});"
+                result = subprocess.run(["node"], input=probe, text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["reloads"], expected)
+
+    def test_consolidated_pair_loss_blocks_the_whole_financial_page_and_custom_never_holds(self):
+        from comparison_http_fixture import certified_agent, add_certified_account
+        user_id, cookie = self._login_cookie("common-corrupt@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        db.upsert_user_ml_link(user_id, client_id="cliente-second", advertiser_id="123", slot_number=2)
+        with certified_agent() as agent:
+            add_certified_account(agent, "cliente-second", "2" * 24)
+            agent.responses[("cliente-second", f"/internal/dash-ads/certified-comparison/{'2' * 24}/comparison")]["financial_daily_generation"] = "3" * 24
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(Request(f"{self.base_url}/online/consolidado", headers={"Cookie": cookie}), timeout=10)
+            self.assertEqual(rejected.exception.code, 409)
+            body = rejected.exception.read().decode()
+            rejected.exception.close()
+            self.assertNotIn('id="comparison-request"', body)
+            self.assertNotIn('id="consolidated-daily"', body)
+            agent.seen.clear()
+            with urlopen(Request(f"{self.base_url}/online/consolidado?period=custom&date_from=2026-11-01&date_to=2026-11-10",
+                                 headers={"Cookie": cookie}), timeout=10) as response:
+                custom = response.read().decode()
+            self.assertNotIn("data-certified-consolidated-watch", custom)
+            self.assertFalse(any("certified-comparison" in path for path, _ in agent.seen))
+
+    def test_online_holds_certified_kpis_and_chart_instead_of_reading_current_sql(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-page@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            # Real accounts exceed the old 8 MB transport cap. This unused
+            # source block must be accepted within the large-response budget
+            # without being duplicated into the rendered dashboard.
+            agent.responses[f"/internal/dash-ads/certified-comparison/{'1' * 24}/primary"]["diagnostic_padding"] = "X" * 8_000_000
+            request = Request(f"{self.base_url}/online?confirmed=1&period=30d", headers={"Cookie": cookie})
+            with urlopen(request, timeout=10) as response:
+                body = response.read().decode()
+            self.assertIn("Dados de 07/12 em processamento", body)
+            self.assertLess(len(body), 1_000_000)
+            payload = json.JSONDecoder().raw_decode(body.split("const DATA = ", 1)[1])[0]
+            self.assertEqual(payload["meta"]["period"], {"dateFrom": "2026-11-07", "dateTo": "2026-12-06"})
+            self.assertEqual(payload["kpis"]["revenue"], 300)
+            self.assertEqual(payload["kpis"]["investment"], 30)
+            self.assertEqual(sum(row["revenue"] for row in payload["accountDailySeries"]), 300)
+            self.assertEqual(sum(row["investment"] for row in payload["accountDailySeries"]), 30)
+            self.assertEqual(payload["meta"]["certifiedComparison"]["served"]["publication_id"], "1" * 24)
+            self.assertEqual(payload["periodComparison"]["period"], {"dateFrom": "2026-10-08", "dateTo": "2026-11-06"})
+            self.assertEqual(payload["periodComparison"]["metrics"]["revenue"]["status"], "available")
+            self.assertEqual(payload["periodComparison"]["metrics"]["revenue"]["previous"], 150)
+            self.assertEqual(payload["periodComparison"]["metrics"]["revenue"]["change"], 1)
+            self.assertFalse(payload["kpis"]["returnsAvailable"])
+            financial_paths = {path for path, _ in agent.seen if path.endswith(("/sales-daily", "/ads-daily", "/operational-cache"))}
+            self.assertEqual(financial_paths, set())
+            watch = re.search(r'<script data-certified-comparison-watch>(.*?)</script>', body, re.S)
+            self.assertIsNotNone(watch)
+            agent.selection.update(requested_ready=True, state="ready", warning="")
+            agent.selection["served"] = {"publication_id": "2" * 24,
+                "primary": {"date_from": "2026-11-08", "date_to": "2026-12-07", "generation": "new-primary"},
+                "comparison": {"date_from": "2026-10-09", "date_to": "2026-11-07", "generation": "new-comparison"}}
+            probe = "const vm=require('node:vm'); const jobs=[];let reloads=0;const notice={textContent:''};\n"
+            probe += "const sandbox={DATA:" + json.dumps(payload) + ",document:{visibilityState:'visible',querySelector:()=>notice},"
+            probe += "window:{location:{reload:()=>reloads++}},setTimeout:(fn,ms)=>{jobs.push(fn);return 1},"
+            probe += "fetch:(path)=>fetch(" + json.dumps(self.base_url) + "+path,{headers:{Cookie:" + json.dumps(cookie) + "}})};\n"
+            probe += "vm.runInNewContext(" + json.dumps(watch.group(1)) + ",sandbox);\n"
+            probe += "(async()=>{await jobs.shift()();console.log(JSON.stringify({reloads,pending:jobs.length}));})().catch(e=>{console.error(e);process.exitCode=1});"
+            result = subprocess.run(["node"], input=probe, text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"reloads": 1, "pending": 0})
+
+    def test_certified_finance_does_not_discard_independently_verified_visits(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-visits@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent(visits_available=True):
+            with urlopen(Request(f"{self.base_url}/online?confirmed=1&period=30d", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            payload = json.JSONDecoder().raw_decode(body.split("const DATA = ", 1)[1])[0]
+            self.assertEqual(payload["periodSummary"]["visits"], 60)
+            self.assertEqual(sum(row["visits"] for row in payload["accountDailySeries"]), 60)
+            self.assertEqual(payload["kpis"]["revenue"], 300)
+
+    def test_certified_comparison_keeps_returns_dependent_on_its_own_exact_receipts(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-returns@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent(returns_available=True):
+            with urlopen(Request(f"{self.base_url}/online?confirmed=1&period=30d", headers={"Cookie": cookie}), timeout=10) as response:
+                body = response.read().decode()
+            payload = json.JSONDecoder().raw_decode(body.split("const DATA = ", 1)[1])[0]
+            self.assertTrue(payload["kpis"]["returnsAvailable"])
+            self.assertEqual(payload["periodComparison"]["metrics"]["returnsAmount"]["previous"], 5)
+            self.assertEqual(payload["periodComparison"]["metrics"]["returnsAmount"]["change"], 1)
+
+    def test_online_item_detail_uses_the_same_preserved_publication(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-detail@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            query = urlencode({"codes": "MLB1", "date_from": "2026-11-07", "date_to": "2026-12-06",
+                               "publication_id": "1" * 24, "days": 30, "partial": "0"})
+            with urlopen(Request(f"{self.base_url}/online/item-daily?{query}", headers={"Cookie": cookie}), timeout=10) as response:
+                payload = json.loads(response.read())
+            self.assertTrue(payload["ok"], payload)
+            self.assertEqual(payload["comparison_publication_id"], "1" * 24)
+            self.assertEqual(len(payload["series"]["MLB1"]), 30)
+            self.assertEqual(sum(row["revenue"] for row in payload["series"]["MLB1"]), 300)
+            self.assertEqual(sum(row["investment"] for row in payload["series"]["MLB1"]), 30)
+            self.assertFalse(any(path.endswith(("/sales-daily", "/ads-daily")) for path, _ in agent.seen))
+
+    def test_online_rejects_a_comparison_half_from_another_publication(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("sealed-wrong-publication@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                              nickname="Conta teste", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            agent.responses[f"/internal/dash-ads/certified-comparison/{'1' * 24}/comparison"]["financial_daily_generation"] = "2" * 24
+            request = Request(f"{self.base_url}/online?confirmed=1&period=30d", headers={"Cookie": cookie})
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(request, timeout=10)
+            self.assertEqual(rejected.exception.code, 409)
+            body = rejected.exception.read().decode()
+            rejected.exception.close()
+            self.assertNotIn("const DATA =", body)
+            self.assertNotIn("Baixar HTML com dados", body)
+
+    def test_comparison_readiness_uses_the_session_account_and_reports_the_held_pair(self):
+        user_id, cookie = self._login_cookie("continuity@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", ml_user_id="456",
+                               nickname="Conta teste", advertiser_id="123", slot_number=1)
+        seen = []
+        answer = {
+            "ok": True, "read_only": True, "client_id": "cliente-continuity", "served_certified": True,
+            "requested_ready": False, "state": "processing", "financial_values_included": False,
+            "requested": {"primary": {"date_from": "2026-11-08", "date_to": "2026-12-07"},
+                          "comparison": {"date_from": "2026-10-09", "date_to": "2026-11-07"}},
+            "served": {"publication_id": "1" * 24,
+                       "primary": {"date_from": "2026-11-07", "date_to": "2026-12-06", "generation": "old-primary"},
+                       "comparison": {"date_from": "2026-10-08", "date_to": "2026-11-06", "generation": "old-comparison"}},
+            "warning": "Dados de 07/12 em processamento. Exibindo dados certificados até 06/12.",
+        }
+
+        class AgentHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((urlparse(self.path).path, parse_qs(urlparse(self.path).query)))
+                body = json.dumps(answer).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                value = datetime(2026, 12, 8, 12, tzinfo=app.ONLINE_TZ)
+                return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), AgentHandler)
+        worker = threading.Thread(target=upstream.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with patch.object(app, "AGENTE_ML_BASE_URL", f"http://127.0.0.1:{upstream.server_port}"), patch.object(app, "datetime", Clock):
+                request = Request(f"{self.base_url}/online/comparison-readiness?period=30d", headers={"Cookie": cookie})
+                with urlopen(request, timeout=5) as response:
+                    payload = json.loads(response.read())
+            self.assertEqual(response.status, 200)
+            self.assertEqual(payload["served"], answer["served"])
+            self.assertEqual(payload["requested"], answer["requested"])
+            self.assertEqual(payload["warning"], answer["warning"])
+            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            self.assertEqual(seen, [("/internal/dash-ads/certified-comparison", {"client_id": ["cliente-continuity"], "days": ["30"]})])
+            self.assertFalse(payload["financial_values_included"])
+            for malformed in (
+                {"served_certified": False, "served": None, "requested_ready": True, "state": "ready"},
+                {"served_certified": False, "served": None, "requested_ready": False, "state": []},
+                {"served_certified": False, "served": None, "requested_ready": False, "state": {}},
+            ):
+                with self.subTest(upstream_state=malformed["state"]):
+                    answer.update(malformed)
+                    with patch.object(app, "AGENTE_ML_BASE_URL", f"http://127.0.0.1:{upstream.server_port}"), patch.object(app, "datetime", Clock):
+                        with self.assertRaises(HTTPError) as caught:
+                            urlopen(request, timeout=5)
+                    self.assertEqual(caught.exception.code, 502)
+                    rejected = json.loads(caught.exception.read())
+                    caught.exception.close()
+                    self.assertEqual(rejected["state"], "failure")
+                    self.assertEqual(rejected["error"], "comparison_selection_invalid")
+                    self.assertIsNone(rejected["served"])
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            worker.join(timeout=3)
 
     def test_online_requires_beta_confirmation_before_redirect(self):
         user_id, cookie = self._login_cookie("warn@example.com")
