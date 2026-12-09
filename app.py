@@ -4566,6 +4566,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/internal/beta/access-sync":
                 self._post_internal_beta_access_sync()
                 return
+            if path == "/internal/catalog-full/quote":
+                self._post_catalog_full_quote()
+                return
             if beta_config.BETA_MODE and (path == "/admin" or path.startswith("/admin/")):
                 _read_and_discard_body(self)
                 _send_json(self, {"ok": False, "error": "Admin gerenciado no ambiente original."}, 403)
@@ -4631,6 +4634,40 @@ class Handler(BaseHTTPRequestHandler):
             _send_html(self, templates.render_error_page(str(exc), tb), 500)
 
     # ----------- Handlers especificos -----------
+
+    def _post_catalog_full_quote(self):
+        # This internal read never trusts caller-supplied financial verdicts.
+        expected = os.environ.get("DASH_ADS_INTERNAL_SECRET") or os.environ.get("COMPETITIVE_WORKER_SECRET", "")
+        supplied = (self.headers.get("X-COMPETITIVE-WORKER-SECRET")
+                    or self.headers.get("X-Internal-Secret")
+                    or self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+        if not expected or not supplied or not secrets.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8")):
+            self.close_connection = True
+            _send_json(self, {"ok": False, "error": "unauthorized"}, 401, private=True)
+            return
+        try:
+            if not 0 < int(self.headers.get("Content-Length", "0")) <= 128_000:
+                raise ValueError("invalid_body_size")
+            payload = _parse_json_body(self)
+            client_id, seller_id = payload.get("client_id"), payload.get("seller_id")
+            if (not isinstance(client_id, str) or not client_id or len(client_id) > 120
+                    or not isinstance(seller_id, str) or not seller_id.isascii() or not seller_id.isdigit()):
+                raise ValueError("invalid_account_identity")
+        except (ValueError, TypeError):
+            self.close_connection = True
+            _send_json(self, {"ok": False, "error": "invalid_quote_request"}, 400, private=True)
+            return
+        links = [link for link in db.list_active_ml_accounts_for_admin() if link["client_id"] == client_id]
+        if not links or any(str(link.get("ml_user_id") or "") != seller_id for link in links):
+            _send_json(self, {"ok": False, "error": "account_identity_unverified"}, 403, private=True)
+            return
+        profile = db.get_intelligence_finance_cache(links[0]["user_id"], client_id)["profile"]
+        # The numeric producer is intentionally not enabled until its verified
+        # financial, commercial, stock and expiry checks are all implemented.
+        gap = "financial_profile_missing" if not profile else "financial_quote_producer_pending"
+        _send_json(self, {"ok": True, "status": "strategy_without_values", "price_quotes": [],
+                          "financial_quotes_verified": False, "data_gaps": [gap], "executed": False},
+                   private=True)
 
     def _post_select_ml_account(self):
         user, token = _current_user(self)

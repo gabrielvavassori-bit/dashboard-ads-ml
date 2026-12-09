@@ -943,6 +943,102 @@ class UsageCounterTests(unittest.TestCase):
 
 
 class HTTPRouteTests(unittest.TestCase):
+    def test_catalog_quote_saved_finance_does_not_certify_unproved_receipts(self):
+        owner, _ = self._login_cookie("catalog-quote-saved-finance@example.com")
+        db.upsert_user_ml_link(owner, "catalog-quote-saved-finance", ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, "catalog-quote-saved-finance", {
+            "costBySku": {"SYNTHETIC-FULL": 40},
+            "fiscalBySku": {"SYNTHETIC-FULL": {"taxRegime": "simple", "simpleTaxRate": 6}},
+        }, [])
+        payload = {"client_id": "catalog-quote-saved-finance", "seller_id": "42",
+                   "margin_verified": True, "promotion_compatibility_verified": True,
+                   "competitiveness_verified": True, "receipt_quote": {
+                       "available": True, "price": 80, "receipt_before_cost_tax": 64,
+                       "sale_fee": 8, "shipping_cost": 8, "rebate": 0,
+                   }}
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(payload).encode(), headers={
+                              "Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                          })
+        with urlopen(request, timeout=15) as response:
+            result = json.load(response)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(result["status"], "strategy_without_values")
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["financial_quotes_verified"])
+        self.assertIn("financial_quote_producer_pending", result["data_gaps"])
+        self.assertFalse(result["executed"])
+        self.assertNotIn("profile", result)
+
+    def test_catalog_quote_rejects_invalid_and_oversized_requests_without_values(self):
+        for raw in (b"null", b"[]", b"{", b"{}", b" " * 128_001,
+                    b'{"client_id":"synthetic","seller_id":42}'):
+            with self.subTest(body_length=len(raw)):
+                request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                                  data=raw, headers={"Content-Type": "application/json",
+                                                    "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(request, timeout=15)
+                response = caught.exception
+                try:
+                    self.assertEqual(response.code, 400)
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertEqual(json.load(response), {"ok": False, "error": "invalid_quote_request"})
+                finally:
+                    response.close()
+
+    def test_catalog_quote_rejects_unauthorized_or_mismatched_account_requests(self):
+        owner, _ = self._login_cookie("catalog-quote-isolation@example.com")
+        db.upsert_user_ml_link(owner, "catalog-quote-isolation", ml_user_id="42", seller_id="42")
+        for secret, client_id, seller_id, expected_status in (
+            ("", "catalog-quote-isolation", "42", 401),
+            ("wrong-secret", "catalog-quote-isolation", "42", 401),
+            ("wrong-é", "catalog-quote-isolation", "42", 401),
+            ("local-worker-secret", "unknown-catalog-account", "42", 403),
+            ("local-worker-secret", "catalog-quote-isolation", "43", 403),
+        ):
+            with self.subTest(client=client_id, seller=seller_id, status=expected_status):
+                request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                                  data=json.dumps({"client_id": client_id, "seller_id": seller_id}).encode(),
+                                  headers={"Content-Type": "application/json",
+                                           "X-COMPETITIVE-WORKER-SECRET": secret})
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(request, timeout=15)
+                response = caught.exception
+                try:
+                    self.assertEqual(response.code, expected_status)
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    result = json.load(response)
+                    self.assertFalse(result["ok"])
+                    self.assertNotIn("price_quotes", result)
+                    self.assertNotIn("profile", result)
+                finally:
+                    response.close()
+
+    def test_catalog_quote_does_not_accept_caller_margin_flags_without_saved_finance(self):
+        owner, _ = self._login_cookie("catalog-quote-synthetic@example.com")
+        db.upsert_user_ml_link(owner, "catalog-quote-synthetic", ml_user_id="42", seller_id="42")
+        payload = {
+            "client_id": "catalog-quote-synthetic", "seller_id": "42",
+            "full_item_id": "MLB1", "outside_item_id": "MLB2",
+            "margin_verified": True, "promotion_compatibility_verified": True,
+            "competitiveness_verified": True,
+        }
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(payload).encode(), headers={
+                              "Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                          })
+        with urlopen(request, timeout=15) as response:
+            self.assertEqual(response.status, 200)
+            result = json.load(response)
+        self.assertEqual(result["status"], "strategy_without_values")
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["financial_quotes_verified"])
+        self.assertIn("financial_profile_missing", result["data_gaps"])
+        self.assertFalse(result["executed"])
+
     @classmethod
     def setUpClass(cls):
         db.init_db()
