@@ -1045,6 +1045,28 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertIn("minimum_margin_missing_or_invalid", result["data_gaps"])
         self.assertEqual(result["price_quotes"], [])
 
+    def test_catalog_quote_blocks_out_of_range_saved_numbers_without_a_traceback(self):
+        client = "catalog-quote-extreme-number"
+        owner, _ = self._login_cookie("catalog-quote-extreme-number@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {
+            "costBySku": {"SYNTHETIC-FULL": 10 ** 400}, "fiscalBySku": {"SYNTHETIC-FULL": {
+                "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 20,
+                "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
+            }},
+        }, [])
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(self._catalog_signed_receipt(client)).encode(), headers={
+                              "Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                          })
+        with urlopen(request, timeout=15) as response:
+            result = json.load(response)
+        self.assertFalse(result["model_check"]["evaluated"])
+        self.assertIn("financial_numeric_input_missing", result["data_gaps"])
+        self.assertEqual(result["price_quotes"], [])
+
+
     def test_catalog_quote_parallel_checks_share_the_render_capacity_without_overlapping(self):
         client = "catalog-quote-capacity"
         owner, _ = self._login_cookie("catalog-quote-capacity@example.com")

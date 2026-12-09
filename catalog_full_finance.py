@@ -23,7 +23,7 @@ class QuoteGap(ValueError):
 
 
 def _number(value, *, maximum=100_000_000, gap="financial_numeric_input_missing"):
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= maximum:
+    if type(value) not in (int, float) or not 0 <= value <= maximum or not math.isfinite(value):
         raise QuoteGap(gap)
     return float(value)
 
