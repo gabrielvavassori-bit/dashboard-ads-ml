@@ -71,6 +71,12 @@ ofertas numericas nem libera preco; revalidacao de proposta futura, estoque,
 promocao e Hermes continuam pendentes. Nao confundir prazo valido no instante
 da resposta com autorizacao duradoura para executar uma oferta.
 
+Suite completa posterior no codigo f4be0c6:456testes em114,944s, OK.
+Guard por catalog_full_finance.py/test_integrations.py terminou exit0,
+incluindo20alvos financeiros. Compilacao e diffcheck passaram. Catalogo
+central:2testes em0,077s,20alvos unicos e comandos iguais ao manifesto.
+Revisao e CI do HEAD final permanecem etapas independentes desta prova local.
+
 ## Revalidacao do perfil durante a avaliacao — complemento posterior
 
 Um teste HTTP concorrente reproduziu RED: custo40 foi alterado para41 pelo
