@@ -165,7 +165,14 @@ def _model_fiscal_inputs(fiscal):
     return values
 
 
-def check_receipt_margin(profile, payload, secret, render_slot):
+def _sku_profile_revision(profile, sku):
+    inputs = {"cost": _sku_value(profile.get("costBySku"), sku),
+              "fiscal": _sku_value(profile.get("fiscalBySku"), sku)}
+    raw = json.dumps(inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def check_receipt_margin(profile, payload, secret, render_slot, *, read_current_profile):
     """Return only a margin verdict, never a price or a financial certification."""
     try:
         receipt = _verified_receipt(payload, secret)
@@ -181,6 +188,7 @@ def check_receipt_margin(profile, payload, secret, render_slot):
         if fiscal.get("evidenceStatus") not in {"user_informed", "document_confirmed"}:
             raise QuoteGap("financial_input_origin_missing")
         fiscal_inputs = _model_fiscal_inputs(fiscal)
+        input_revision = _sku_profile_revision(profile, sku)
         model, revision = _existing_model()
         node = shutil.which("node")
         if not node:
@@ -200,8 +208,11 @@ def check_receipt_margin(profile, payload, secret, render_slot):
             render_slot.release()
         if result.get("available") is not True or type(result.get("margin")) not in (int, float) or not math.isfinite(result["margin"]):
             raise QuoteGap("financial_model_result_unavailable")
+        if _sku_profile_revision(read_current_profile(), sku) != input_revision:
+            raise QuoteGap("financial_inputs_changed_during_evaluation")
         return {"evaluated": True, "margin_eligible": result["margin"] + 1e-9 >= minimum,
-                "model_revision": revision, "data_gaps": ["commercial_quote_context_pending"]}
+                "model_revision": revision, "financial_input_revision": input_revision,
+                "data_gaps": ["commercial_quote_context_pending"]}
     except QuoteGap as exc:
         return {"evaluated": False, "data_gaps": [str(exc)]}
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, RecursionError):

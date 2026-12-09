@@ -49,6 +49,34 @@ Ainda faltam cotacao das duas ofertas, prova comercial/estoque/promocao,
 competitividade, integracao Hermes e validacao real; nao ativar o fluxo
 automaticamente.
 
+## Revalidacao do perfil durante a avaliacao — complemento posterior
+
+Um teste HTTP concorrente reproduziu RED: custo40 foi alterado para41 pelo
+endpoint de cadastro enquanto o processo externo do modelo estava pausado,
+mas a resposta ainda devolvia evaluated=true/margin_eligible=true da entrada
+antiga. O processo externo foi substituido apenas na fronteira subprocess.run;
+rotas, autenticacao e SQLite temporario continuaram reais. Nao houve chamadaML.
+
+O servidor agora identifica por SHA256 o custo e o perfil fiscal do SKU
+selecionado e faz nova leitura canonica apos o calculo, sem carregar saleCosts.
+Se as entradas mudaram, devolve evaluated=false e a lacuna
+financial_inputs_changed_during_evaluation, sem margin_eligible antigo.
+Em sucesso, financial_input_revision identifica os valores lidos, nao conta,
+identidade, certificacao fiscal independente ou autorizacao para publicar.
+Nao usa updatedAt com resolucao de segundos para deduzir igualdade.
+
+GREEN: testeHTTP passou em2,182s com tres intercalacoes controladas: mudar
+custo bloqueia; mudar aliquota bloqueia; editar outroSKU da mesma conta nao
+invalida a leitura selecionada. O veredicto vale apenas para o snapshot
+revalidado naquele instante. Nao garante que o perfil nao mude apos a resposta
+nem substitui revalidacao de proposta futura, estoque, promocao ou expiracao.
+A #217 permanece parcial, strategy_without_values, sem preco aplicado.
+
+REGRESSION-001, manifesto e CI existentes recebem esse teste (19alvosHTTP),
+sem novoID ou mudanca na identidade da regra. Suite completa, guard e revisao
+deste complemento devem ter evidencias proprias; resultados anteriores nao
+certificam esta alteracao. Nao foi publicado em producao.
+
 ## Isolamento da suite — causa do HTTP 400 e prova posterior
 
 A descoberta completa importava db antes de configurar DATA_DIR neste

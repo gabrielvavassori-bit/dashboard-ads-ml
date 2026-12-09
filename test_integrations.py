@@ -1067,6 +1067,58 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertFalse(blocked["model_check"]["evaluated"])
         self.assertIn("purchase_tax_treatment_missing", blocked["data_gaps"])
 
+    def test_catalog_quote_revalidates_only_its_saved_sku_after_concurrent_profile_edits(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+        edits = [
+            ("cost", {"sku": "SYNTHETIC-FULL", "cost": 41, "expectedCost": 40,
+                      "fiscal": fiscal, "expectedFiscal": fiscal}, False),
+            ("tax", {"sku": "SYNTHETIC-FULL", "fiscalPatch": {"simpleTaxRate": 7},
+                     "expectedFiscal": fiscal}, False),
+            ("other", {"sku": "OTHER-SYNTHETIC", "cost": 99, "expectedCost": None,
+                       "fiscal": fiscal, "expectedFiscal": None}, True),
+        ]
+        for label, edit, evaluated in edits:
+            with self.subTest(edit=label):
+                client = "catalog-quote-profile-race-" + label
+                owner, cookie = self._login_cookie(client + "@example.com")
+                db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+                self._post_json("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                                "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
+                                {"Cookie": cookie})
+                started, release = threading.Event(), threading.Event()
+
+                def bounded_external_model(*args, **kwargs):
+                    started.set()
+                    if not release.wait(5):
+                        raise TimeoutError("Synthetic model not released")
+                    return subprocess.CompletedProcess(args[0], 0,
+                            stdout='{"available":true,"margin":99}', stderr="")
+
+                with patch("catalog_full_finance.subprocess.run", side_effect=bounded_external_model):
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(self._post_json, "/internal/catalog-full/quote",
+                                             self._catalog_signed_receipt(client),
+                                             {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                        try:
+                            self.assertTrue(started.wait(5), "Quote did not reach the external model")
+                            self._post_json("/api/finance-profile", {"skuChanges": [edit]}, {"Cookie": cookie})
+                        finally:
+                            release.set()
+                        result = future.result(timeout=10)
+                self.assertIs(result["model_check"]["evaluated"], evaluated, result)
+                if evaluated:
+                    self.assertRegex(result["model_check"]["financial_input_revision"], r"^[a-f0-9]{64}$")
+                    self.assertNotIn("financial_inputs_changed_during_evaluation", result["data_gaps"])
+                else:
+                    self.assertIn("financial_inputs_changed_during_evaluation", result["data_gaps"])
+                    self.assertNotIn("margin_eligible", result["model_check"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
     def test_catalog_quote_uses_saved_real_inputs_without_crediting_net_product_cost_twice(self):
         client = "catalog-quote-real-net"
         owner, cookie = self._login_cookie("catalog-quote-real-net@example.com")

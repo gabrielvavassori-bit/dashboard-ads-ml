@@ -4696,7 +4696,11 @@ class Handler(BaseHTTPRequestHandler):
         check = {"evaluated": False}
         if profile:
             from catalog_full_finance import check_receipt_margin
-            check = check_receipt_margin(profile, payload, expected, _online_dashboard_semaphore)
+            check = check_receipt_margin(
+                profile, payload, expected, _online_dashboard_semaphore,
+                read_current_profile=lambda: db.get_intelligence_finance_cache(
+                    links[0]["user_id"], client_id, include_sale_costs=False)["profile"],
+            )
         _send_json(self, {"ok": True, "status": "strategy_without_values", "price_quotes": [],
                           "financial_quotes_verified": False, "data_gaps": [gap, *check.pop("data_gaps", [])],
                           "model_check": check, "executed": False},
