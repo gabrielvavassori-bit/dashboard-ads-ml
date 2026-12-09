@@ -132,7 +132,7 @@ def check_receipt_margin(profile, payload, secret, render_slot):
         tax = _number(fiscal.get("simpleTaxRate"), maximum=100)
         minimum = _number(fiscal.get("minimumMarginPercent"), maximum=100,
                           gap="minimum_margin_missing_or_invalid")
-        if fiscal.get("purchaseTaxTreatment") not in {"included_in_cost", "out_of_scope"}:
+        if fiscal.get("icmsStDecision") not in {"included_in_cost", "out_of_scope"}:
             raise QuoteGap("purchase_tax_treatment_missing")
         if fiscal.get("evidenceStatus") not in {"user_informed", "document_confirmed"}:
             raise QuoteGap("financial_input_origin_missing")

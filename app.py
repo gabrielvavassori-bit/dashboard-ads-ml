@@ -3584,7 +3584,7 @@ class Handler(BaseHTTPRequestHandler):
                     if len(json.dumps(fiscal_patch if partial else fiscal, ensure_ascii=True).encode("utf-8")) > 50_000:
                         raise ValueError("Dados fiscais do SKU excedem o limite permitido.")
                     for value in (cost, expected_cost):
-                        if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0 or value > 1e15):
+                        if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 1e15 or not math.isfinite(value)):
                             raise ValueError("Custo do SKU invalido.")
                     cleaned = {"sku": sku, "expectedFiscal": expected_fiscal}
                     if "cost" in change:

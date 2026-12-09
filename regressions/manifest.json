@@ -143,6 +143,8 @@
         {
           "command": ["{python}", "-m", "unittest", "-v",
             "test_integrations.HTTPRouteTests.test_catalog_quote_checks_saved_margin_with_the_existing_model_without_releasing_prices",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_uses_the_purchase_tax_decision_saved_by_the_existing_http_profile",
+            "test_integrations.HTTPRouteTests.test_finance_profile_rejects_overflowing_costs_without_saving_or_server_errors",
             "test_integrations.HTTPRouteTests.test_catalog_quote_preserves_the_signed_payload_across_numeric_json_roundtrips",
             "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_a_changed_view_of_the_opaque_signed_payload",
             "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_expired_tampered_or_foreign_receipts_before_model_evaluation",

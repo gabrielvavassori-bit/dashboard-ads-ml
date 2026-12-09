@@ -989,7 +989,7 @@ class HTTPRouteTests(unittest.TestCase):
             db.upsert_intelligence_finance_cache(owner, client, {
                 "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
                     "taxRegime": "simple", "simpleTaxRate": 6,
-                    "minimumMarginPercent": minimum, "purchaseTaxTreatment": "included_in_cost",
+                    "minimumMarginPercent": minimum, "icmsStDecision": "included_in_cost",
                     "evidenceStatus": "user_informed",
                 }},
             }, [])
@@ -1009,6 +1009,66 @@ class HTTPRouteTests(unittest.TestCase):
                 self.assertFalse(result["financial_quotes_verified"])
                 self.assertFalse(result["executed"])
 
+    def test_catalog_quote_uses_the_purchase_tax_decision_saved_by_the_existing_http_profile(self):
+        client = "catalog-quote-canonical-tax"
+        owner, cookie = self._login_cookie("catalog-quote-canonical-tax@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+
+        def save(change):
+            request = Request(self.base_url + "/api/finance-profile", method="POST",
+                              data=json.dumps({"skuChanges": [change]}).encode(),
+                              headers={"Content-Type": "application/json", "Cookie": cookie})
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+
+        def evaluate():
+            request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                              data=json.dumps(self._catalog_signed_receipt(client)).encode(),
+                              headers={"Content-Type": "application/json",
+                                       "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+
+        saved = save({"sku": "SYNTHETIC-FULL", "cost": 40, "expectedCost": None,
+                      "fiscal": fiscal, "expectedFiscal": None})
+        self.assertTrue(saved["ok"])
+        stored = saved["profile"]["fiscalBySku"]["SYNTHETIC-FULL"]
+        self.assertEqual(stored["icmsStDecision"], "included_in_cost")
+        self.assertNotIn("purchaseTaxTreatment", stored)
+        result = evaluate()
+        self.assertTrue(result["model_check"]["evaluated"], result)
+        self.assertTrue(result["model_check"]["margin_eligible"])
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["executed"])
+
+        # A draft-only alias cannot override an unknown canonical decision.
+        save({"sku": "SYNTHETIC-FULL", "expectedFiscal": stored,
+              "fiscalPatch": {"icmsStDecision": "unknown", "purchaseTaxTreatment": "included_in_cost"}})
+        blocked = evaluate()
+        self.assertFalse(blocked["model_check"]["evaluated"])
+        self.assertIn("purchase_tax_treatment_missing", blocked["data_gaps"])
+
+    def test_finance_profile_rejects_overflowing_costs_without_saving_or_server_errors(self):
+        client = "catalog-profile-cost-bounds"
+        owner, cookie = self._login_cookie("catalog-profile-cost-bounds@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        for field in ("cost", "expectedCost"):
+            with self.subTest(field=field):
+                change = {"sku": "SYNTHETIC-FULL", "cost": 40, "expectedCost": None,
+                          "fiscal": {}, "expectedFiscal": None, field: 10 ** 400}
+                request = Request(self.base_url + "/api/finance-profile", method="POST",
+                                  data=json.dumps({"skuChanges": [change]}).encode(),
+                                  headers={"Content-Type": "application/json", "Cookie": cookie})
+                with self.assertRaises(HTTPError) as raised:
+                    urlopen(request, timeout=15)
+                self.assertEqual(raised.exception.code, 400)
+                self.assertFalse(json.load(raised.exception)["ok"])
+        with urlopen(Request(self.base_url + "/api/finance-profile", headers={"Cookie": cookie}), timeout=15) as response:
+            stored = json.load(response)
+        self.assertNotIn("SYNTHETIC-FULL", (stored.get("profile") or {}).get("costBySku", {}))
+
     def test_catalog_quote_preserves_the_signed_payload_across_numeric_json_roundtrips(self):
         client = "catalog-quote-wire-numbers"
         owner, _ = self._login_cookie("catalog-quote-wire-numbers@example.com")
@@ -1016,7 +1076,7 @@ class HTTPRouteTests(unittest.TestCase):
         db.upsert_intelligence_finance_cache(owner, client, {
             "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
                 "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
-                "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
+                "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
             }},
         }, [])
         envelope = self._catalog_signed_receipt(client)
@@ -1062,7 +1122,7 @@ class HTTPRouteTests(unittest.TestCase):
         db.upsert_intelligence_finance_cache(owner, client, {
             "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
                 "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 20,
-                "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
+                "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
             }},
         }, [])
         # A structurally valid five-minute receipt, already expired five minutes ago.
@@ -1095,7 +1155,7 @@ class HTTPRouteTests(unittest.TestCase):
         db.upsert_intelligence_finance_cache(owner, client, {
             "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
                 "taxRegime": "simple", "simpleTaxRate": 6,
-                "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
+                "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
             }},
         }, [])
         payload = self._catalog_signed_receipt(client)
@@ -1122,7 +1182,7 @@ class HTTPRouteTests(unittest.TestCase):
                     "costBySku": {"SYNTHETIC-FULL": 10 ** 400 if origin == "saved_cost" else 40},
                     "fiscalBySku": {"SYNTHETIC-FULL": {
                         "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 20,
-                        "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
+                        "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
                     }},
                 }, [])
                 payload = self._catalog_signed_receipt(client)
@@ -1148,7 +1208,7 @@ class HTTPRouteTests(unittest.TestCase):
         db.upsert_intelligence_finance_cache(owner, client, {
             "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
                 "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 20,
-                "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
+                "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
             }},
         }, [])
         entered, release = threading.Event(), threading.Event()
