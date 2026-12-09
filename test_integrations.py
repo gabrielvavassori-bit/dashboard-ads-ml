@@ -53,6 +53,17 @@ webhook = importlib.reload(webhook)
 app = importlib.reload(app)
 
 
+def setUpModule():
+    # Discovery can import db before DATA_DIR above is set. Bind the actual
+    # database path during this module's execution, not only its environment,
+    # so repeated suites cannot reuse a checkout's persistent local database.
+    isolated_db = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(isolated_db.cleanup)
+    database_path = patch.object(db, "DB_PATH", pathlib.Path(isolated_db.name) / "app.db")
+    database_path.start()
+    unittest.addModuleCleanup(database_path.stop)
+
+
 class DashAdsBridgeResponseTests(unittest.TestCase):
     def test_decodes_plain_and_gzip_json_without_exposing_raw_response(self):
         raw = b'{"ok": true, "message": "safe"}'

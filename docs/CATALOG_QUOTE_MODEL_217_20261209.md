@@ -36,7 +36,9 @@ como bruto e omitindo imposto Presumido foram detectadas:2/1/1 falhas,
 zero erros. Cada mutacao rodou em subprocesso separado; processo normal
 posterior passou4 testes em12,237s. A primeira tentativa de restauracao no
 mesmo processo terminou com HTTP400 e nao foi contada como prova de GREEN.
-Nenhum arquivo fonte foi alterado pelas mutacoes nem banco real foi usado.
+Nenhum arquivo fonte foi alterado pelas mutacoes. A investigacao posterior
+abaixo corrige a afirmacao inicial de isolamento: a descoberta completa
+reutilizava um banco local do checkout, embora nao acessasse producao.
 
 REGRESSION-001 e CI existente receberam os4 testes (18 alvos HTTP).
 Guard por catalog_full_finance.py passou com exit0, grupos59 e18; compilacao
@@ -46,6 +48,28 @@ Sem nova regra fiscal, novo ID, interface de margem minima ou classeE.
 Ainda faltam cotacao das duas ofertas, prova comercial/estoque/promocao,
 competitividade, integracao Hermes e validacao real; nao ativar o fluxo
 automaticamente.
+
+## Isolamento da suite — causa do HTTP 400 e prova posterior
+
+A descoberta completa importava db antes de configurar DATA_DIR neste
+modulo. A leitura confirmou db.DB_PATH=data/app.db enquanto TEST_DIR e a
+variavel DATA_DIR apontavam para outra pasta temporaria. Perfis sinteticos
+de execucoes anteriores permaneciam no banco local do checkout. O HTTP400
+era a recusa correta de concorrencia otimista, com a mensagem "Cadastro
+alterado em outra aba"; nao foi comprovada mistura de contas em producao.
+O banco local preexistente nao foi apagado, restaurado ou usado como fixture
+na validacao corrigida. Nenhum banco de producao foi alterado nestes testes.
+
+setUpModule agora vincula explicitamente db.DB_PATH a um banco temporario
+novo e restaura o caminho anterior pelo cleanup de unittest. A protecao
+de concorrencia da aplicacao continua intacta. Retirando esse isolamento
+somente em memoria, num banco temporario, a primeira execucao HTTP passou
+e a segunda reproduziu exatamente um erro400 (RED). Com o isolamento ativo,
+quatro cenarios HTTP passaram duas vezes no mesmo processo (5,149s/5,191s),
+com restauracao do caminho do banco depois de cada execucao. A suite completa
+posterior passou454 testes em110,864s; o guard por test_integrations.py e
+catalog_full_finance.py terminou com exit0. Revisao e CI deste complemento
+continuam separados dessa prova local; publicacao ainda nao ocorreu.
 
 O conector requerido pela skill foi agora localizado em Documentos/Skills
 e carregou os5 registries pelo MarketplaceGovernanceConnector, com trace
