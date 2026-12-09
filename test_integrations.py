@@ -956,6 +956,12 @@ class UsageCounterTests(unittest.TestCase):
 
 
 class HTTPRouteTests(unittest.TestCase):
+    def _post_json(self, path, body, headers):
+        request = Request(self.base_url + path, method="POST", data=json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json", **headers})
+        with urlopen(request, timeout=15) as response:
+            return json.load(response)
+
     def test_catalog_quote_drains_bounded_rejected_uploads_before_closing_the_connection(self):
         port = urlparse(self.base_url).port
         for size, secret, status in ((5000, "wrong-secret", 401), (128_001, "local-worker-secret", 400)):
@@ -1073,11 +1079,7 @@ class HTTPRouteTests(unittest.TestCase):
                   "ipiInputRate": 0, "icmsInputRate": 0, "pisCofinsInputRate": 9.25,
                   "ipiOutputRate": 0, "icmsOutputRate": 12, "pisCofinsOutputRate": 9.25}
 
-        def post(path, body, headers):
-            request = Request(self.base_url + path, method="POST", data=json.dumps(body).encode(),
-                              headers={"Content-Type": "application/json", **headers})
-            with urlopen(request, timeout=15) as response:
-                return json.load(response)
+        post = self._post_json
 
         saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
                      "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
@@ -1112,11 +1114,7 @@ class HTTPRouteTests(unittest.TestCase):
                   "ipiOutputRate": 0, "icmsOutputRate": 0, "pisCofinsOutputRate": 0,
                   "presumedTaxRate": 5, "simpleTaxRate": 90}
 
-        def post(path, body, headers):
-            request = Request(self.base_url + path, method="POST", data=json.dumps(body).encode(),
-                              headers={"Content-Type": "application/json", **headers})
-            with urlopen(request, timeout=15) as response:
-                return json.load(response)
+        post = self._post_json
 
         saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
                      "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
@@ -1148,11 +1146,7 @@ class HTTPRouteTests(unittest.TestCase):
                 "ipiInputRate": 0, "icmsInputRate": 0, "pisCofinsInputRate": 9.25,
                 "ipiOutputRate": 0, "icmsOutputRate": 12, "pisCofinsOutputRate": 9.25}
 
-        def post(path, body, headers):
-            request = Request(self.base_url + path, method="POST", data=json.dumps(body).encode(),
-                              headers={"Content-Type": "application/json", **headers})
-            with urlopen(request, timeout=15) as response:
-                return json.load(response)
+        post = self._post_json
 
         saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
                      "cost": 40, "expectedCost": None, "fiscal": base, "expectedFiscal": None}]},
