@@ -22,8 +22,20 @@ Mesmo quando o modelo calcula a margem, a resposta continua `strategy_without_va
 - Mutação apenas em memória removeu o custo da fórmula no processo de teste: o mesmo cenário falhou exatamente no limite de 24,01% (uma falha, zero erros, 1,620 s). Nenhum arquivo fonte ou banco real foi alterado pela experiência.
 - Falta de margem mínima: RED recebia uma causa numérica genérica; GREEN informa `minimum_margin_missing_or_invalid`, ignorando a margem declarada no corpo do pedido.
 - Cobertura adicional: recibos vencido, adulterado e de outra conta são recusados antes do modelo. Dois HTTPs concorrentes compartilham a capacidade: o segundo informa `financial_model_busy`; o primeiro termina com o modelo real após liberar a barreira sintética no limite do subprocesso. A thread termina antes de restaurar os fixtures.
-- Oito cenários HTTP vinculados à REGRESSION-001 no manifesto local e na pipeline crítica existente. Não foi criado outro ID ou CI. A regra financeira e os contratos operacionais existentes permanecem inalterados.
+- Dez cenários HTTP vinculados à REGRESSION-001 no manifesto local e na pipeline crítica existente. Não foi criado outro ID ou CI. A regra financeira e os contratos operacionais existentes permanecem inalterados.
 
 Consulta da skill financeira utilizou os oito registros do leitor canônico `core.knowledge_loader.load_knowledge_base`; o conector nomeado na skill continua indisponível, como já registrado. A regra central exige frete oficial do candidato antes de aprovar margem; nenhum parâmetro histórico foi aplicado automaticamente.
 
 Não houve chamada ML, e-mail, Telegram, escrita em banco real ou novo deploy nesta fatia. Histórico Lonas e validação real da cotação continuam pendentes. Sem classe E.
+
+## Revisão final e novas proteções
+
+A revisão de especificação encontrou um inteiro JSON válido, `10**400`, causando `OverflowError` antes da checagem de faixa. O teste HTTP reproduziu RED/500; a validação agora confere o limite antes de converter para ponto flutuante. GREEN cobre tanto custo salvo quanto preço de recibo assinado, mantendo estratégia sem valores e sem traceback.
+
+Um teste de transporte controlado também demonstrou a rejeição da conexão enquanto o cliente ainda enviava um corpo pequeno: RED nos casos 401 e 400. A recusa agora consome no máximo 128.001 bytes, em blocos de 16.384, com prazo total de dois segundos por relógio monotônico. Restaura o timeout e fecha a conexão; comprimentos malformados ou maiores não provocam leitura ilimitada. GREEN nos casos de transporte, autorização e corpo acima do limite. Isso demonstra a correção desse comportamento controlado, não uma causa universal para todo reset intermitente no Windows. Outras rotas não foram alteradas.
+
+Revisões finais no delta `cf90745`/`ca3be66`: Standards sem violação documentada, com uma observação não bloqueante sobre autenticação repetida; Spec sem achados bloqueantes restantes. A revisão independente executou os dez testes HTTP no Python 3.14: OK em 3,662 s.
+
+Suíte completa final no Python 3.12 isolado: **446 testes em 80,631 s, OK com 10 skips** de navegador por Playwright ausente. Guard amplo por `app.py`, `db.py` e `catalog_full_finance.py`: exit0. Compilação Python e verificação de diff passaram. Estes resultados não substituem o emissor real, o protocolo das duas ofertas, o teste completo MCP/Hermes ou uma prova de produção.
+
+O agente principal não deve consumir essa entrada ainda não publicada como cotação disponível. A futura integração continua subordinada à fonte central OAuth, ao orçamento de chamadas e à comprovação dos fatos na origem; a assinatura de transporte não cria outra fonte de verdade.
