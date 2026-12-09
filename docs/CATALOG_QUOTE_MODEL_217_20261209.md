@@ -49,6 +49,28 @@ Ainda faltam cotacao das duas ofertas, prova comercial/estoque/promocao,
 competitividade, integracao Hermes e validacao real; nao ativar o fluxo
 automaticamente.
 
+## Recibo vencido durante o calculo — complemento posterior
+
+O teste HTTP com relogio controlado reproduziu2falhas antes da correcao:
+um recibo valido na entrada ainda resultava evaluated=true quando o modelo
+terminava exatamente no expires_at ou1segundo depois. O caso imediatamente
+anterior ao vencimento (expires_at-0,001s) permaneceu valido.
+
+O servidor reaplica a verificacao do recibo original depois do modelo e da
+releitura do perfil, antes de devolver o veredicto. Nao reassina o recibo,
+nao recalcula sua validade a partir da conclusao e nao consulta a API.
+Assinatura, identidade, valores e prazo continuam usando o mesmo contrato.
+No vencimento exato ou posterior, evaluated=false e a lacuna
+official_receipt_expired_or_invalid substituem qualquer margem antiga.
+
+GREEN inicial:3testesHTTP em2,600s, incluindo esse limite, rejeicoes antigas
+e edicao concorrente do perfil. Apenas tempo/processo externo sao controlados;
+HTTP e SQLite temporario sao reais. REGRESSION-001/CI/manifestos recebem o
+novo alvo (20alvos financeiros), sem novoID. A #217 ainda nao produz duas
+ofertas numericas nem libera preco; revalidacao de proposta futura, estoque,
+promocao e Hermes continuam pendentes. Nao confundir prazo valido no instante
+da resposta com autorizacao duradoura para executar uma oferta.
+
 ## Revalidacao do perfil durante a avaliacao — complemento posterior
 
 Um teste HTTP concorrente reproduziu RED: custo40 foi alterado para41 pelo

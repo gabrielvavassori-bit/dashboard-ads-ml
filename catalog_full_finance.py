@@ -210,6 +210,9 @@ def check_receipt_margin(profile, payload, secret, render_slot, *, read_current_
             raise QuoteGap("financial_model_result_unavailable")
         if _sku_profile_revision(read_current_profile(), sku) != input_revision:
             raise QuoteGap("financial_inputs_changed_during_evaluation")
+        # A receipt valid on entry may expire while the external model runs.
+        # Revalidate its original deadline; never renew it from completion time.
+        _verified_receipt(payload, secret)
         return {"evaluated": True, "margin_eligible": result["margin"] + 1e-9 >= minimum,
                 "model_revision": revision, "financial_input_revision": input_revision,
                 "data_gaps": ["commercial_quote_context_pending"]}

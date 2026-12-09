@@ -1340,6 +1340,37 @@ class HTTPRouteTests(unittest.TestCase):
         self.assertEqual(result["price_quotes"], [])
         self.assertFalse(result["executed"])
 
+    def test_catalog_quote_rechecks_receipt_expiration_after_model_evaluation(self):
+        client = "catalog-quote-expiry-race"
+        owner, cookie = self._login_cookie("catalog-quote-expiry-race@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+        self._post_json("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                        "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
+                        {"Cookie": cookie})
+        payload = self._catalog_signed_receipt(client)
+        for offset, evaluated in ((-.001, True), (0, False), (1, False)):
+            with self.subTest(expiry_offset=offset):
+                clock = [payload["receipt"]["observed_at"] + 1]
+
+                def external_model(*args, **kwargs):
+                    clock[0] = payload["receipt"]["expires_at"] + offset
+                    return subprocess.CompletedProcess(args[0], 0,
+                            stdout='{"available":true,"margin":99}', stderr="")
+
+                with patch("catalog_full_finance.time.time", side_effect=lambda: clock[0]), \
+                        patch("catalog_full_finance.subprocess.run", side_effect=external_model):
+                    result = self._post_json("/internal/catalog-full/quote", payload,
+                                             {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                self.assertIs(result["model_check"]["evaluated"], evaluated, result)
+                if not evaluated:
+                    self.assertIn("official_receipt_expired_or_invalid", result["data_gaps"])
+                    self.assertNotIn("margin_eligible", result["model_check"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
     def test_catalog_quote_rejects_expired_tampered_or_foreign_receipts_before_model_evaluation(self):
         client = "catalog-quote-receipt-proof"
         owner, _ = self._login_cookie("catalog-quote-receipt-proof@example.com")
