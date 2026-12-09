@@ -7,6 +7,8 @@ import json
 import os
 import pathlib
 import re
+import select
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -943,6 +945,27 @@ class UsageCounterTests(unittest.TestCase):
 
 
 class HTTPRouteTests(unittest.TestCase):
+    def test_catalog_quote_drains_bounded_rejected_uploads_before_closing_the_connection(self):
+        port = urlparse(self.base_url).port
+        for size, secret, status in ((5000, "wrong-secret", 401), (128_001, "local-worker-secret", 400)):
+            with self.subTest(status=status):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+                    headers = (f"POST /internal/catalog-full/quote HTTP/1.0\r\nHost: localhost\r\n"
+                               f"Content-Length: {size}\r\nContent-Type: application/json\r\n"
+                               f"X-COMPETITIVE-WORKER-SECRET: {secret}\r\n\r\n").encode()
+                    connection.sendall(headers + b" ")
+                    readable, _, _ = select.select([connection], [], [], .05)
+                    self.assertFalse(readable, "server rejected while the bounded upload was still being sent")
+                    connection.sendall(b" " * (size - 1))
+                    with connection.makefile("rb") as response:
+                        self.assertIn(f" {status} ".encode(), response.readline())
+
+    @staticmethod
+    def _catalog_receipt_signature(receipt):
+        key = hmac.new(b"local-worker-secret", b"catalog-full-financial-receipt-v1", hashlib.sha256).digest()
+        return hmac.new(key, json.dumps(receipt, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=True, allow_nan=False).encode(), hashlib.sha256).hexdigest()
+
     @staticmethod
     def _catalog_signed_receipt(client_id, *, expires_in=300, observed_before=0):
         issued = int(datetime.now(timezone.utc).timestamp()) - observed_before
@@ -953,10 +976,8 @@ class HTTPRouteTests(unittest.TestCase):
                    "receipt_quote": {"available": True, "price": 80,
                                      "receipt_before_cost_tax": 64, "sale_fee": 8,
                                      "shipping_cost": 8, "rebate": 0}}
-        key = hmac.new(b"local-worker-secret", b"catalog-full-financial-receipt-v1", hashlib.sha256).digest()
-        signature = hmac.new(key, json.dumps(receipt, sort_keys=True, separators=(",", ":"),
-                                            ensure_ascii=True, allow_nan=False).encode(), hashlib.sha256).hexdigest()
-        return {"client_id": client_id, "seller_id": "42", "receipt": receipt, "receipt_signature": signature}
+        return {"client_id": client_id, "seller_id": "42", "receipt": receipt,
+                "receipt_signature": HTTPRouteTests._catalog_receipt_signature(receipt)}
 
     def test_catalog_quote_checks_saved_margin_with_the_existing_model_without_releasing_prices(self):
         client = "catalog-quote-model"
@@ -1049,22 +1070,29 @@ class HTTPRouteTests(unittest.TestCase):
         client = "catalog-quote-extreme-number"
         owner, _ = self._login_cookie("catalog-quote-extreme-number@example.com")
         db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
-        db.upsert_intelligence_finance_cache(owner, client, {
-            "costBySku": {"SYNTHETIC-FULL": 10 ** 400}, "fiscalBySku": {"SYNTHETIC-FULL": {
-                "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 20,
-                "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
-            }},
-        }, [])
-        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
-                          data=json.dumps(self._catalog_signed_receipt(client)).encode(), headers={
-                              "Content-Type": "application/json",
-                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
-                          })
-        with urlopen(request, timeout=15) as response:
-            result = json.load(response)
-        self.assertFalse(result["model_check"]["evaluated"])
-        self.assertIn("financial_numeric_input_missing", result["data_gaps"])
-        self.assertEqual(result["price_quotes"], [])
+        for origin in ("saved_cost", "signed_receipt"):
+            with self.subTest(origin=origin):
+                db.upsert_intelligence_finance_cache(owner, client, {
+                    "costBySku": {"SYNTHETIC-FULL": 10 ** 400 if origin == "saved_cost" else 40},
+                    "fiscalBySku": {"SYNTHETIC-FULL": {
+                        "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 20,
+                        "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
+                    }},
+                }, [])
+                payload = self._catalog_signed_receipt(client)
+                if origin == "signed_receipt":
+                    payload["receipt"]["receipt_quote"]["price"] = 10 ** 400
+                    payload["receipt_signature"] = self._catalog_receipt_signature(payload["receipt"])
+                request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                                  data=json.dumps(payload).encode(), headers={
+                                      "Content-Type": "application/json",
+                                      "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                                  })
+                with urlopen(request, timeout=15) as response:
+                    result = json.load(response)
+                self.assertFalse(result["model_check"]["evaluated"])
+                self.assertIn("financial_numeric_input_missing", result["data_gaps"])
+                self.assertEqual(result["price_quotes"], [])
 
 
     def test_catalog_quote_parallel_checks_share_the_render_capacity_without_overlapping(self):

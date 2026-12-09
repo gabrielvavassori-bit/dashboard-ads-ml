@@ -4635,27 +4635,55 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----------- Handlers especificos -----------
 
+    def _reject_catalog_quote(self, error, status, unread_body_size=0):
+        # Complete small rejected uploads before closing, avoiding resets while
+        # clients are still sending. Bound both bytes and total drain time.
+        if 0 < unread_body_size <= 128_001:
+            previous_timeout = self.connection.gettimeout()
+            deadline = time.monotonic() + 2
+            try:
+                remaining = unread_body_size
+                while remaining:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        break
+                    self.connection.settimeout(timeout)
+                    chunk = self.rfile.read1(min(remaining, 16_384))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.connection.settimeout(previous_timeout)
+        self.close_connection = True
+        _send_json(self, {"ok": False, "error": error}, status, private=True)
+
     def _post_catalog_full_quote(self):
         # This internal read never trusts caller-supplied financial verdicts.
+        try:
+            body_size = int(self.headers.get("Content-Length", "0"))
+        except (ValueError, TypeError):
+            body_size = 0
         expected = os.environ.get("DASH_ADS_INTERNAL_SECRET") or os.environ.get("COMPETITIVE_WORKER_SECRET", "")
         supplied = (self.headers.get("X-COMPETITIVE-WORKER-SECRET")
                     or self.headers.get("X-Internal-Secret")
                     or self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
         if not expected or not supplied or not secrets.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8")):
-            self.close_connection = True
-            _send_json(self, {"ok": False, "error": "unauthorized"}, 401, private=True)
+            self._reject_catalog_quote("unauthorized", 401, body_size)
             return
+        body_read_started = False
         try:
-            if not 0 < int(self.headers.get("Content-Length", "0")) <= 128_000:
+            if not 0 < body_size <= 128_000:
                 raise ValueError("invalid_body_size")
+            body_read_started = True
             payload = _parse_json_body(self)
             client_id, seller_id = payload.get("client_id"), payload.get("seller_id")
             if (not isinstance(client_id, str) or not client_id or len(client_id) > 120
                     or not isinstance(seller_id, str) or not seller_id.isascii() or not seller_id.isdigit()):
                 raise ValueError("invalid_account_identity")
         except (ValueError, TypeError, RecursionError):
-            self.close_connection = True
-            _send_json(self, {"ok": False, "error": "invalid_quote_request"}, 400, private=True)
+            self._reject_catalog_quote("invalid_quote_request", 400, 0 if body_read_started else body_size)
             return
         links = [link for link in db.list_active_ml_accounts_for_admin() if link["client_id"] == client_id]
         if not links or any(str(link.get("ml_user_id") or "") != seller_id for link in links):

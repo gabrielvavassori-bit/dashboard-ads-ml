@@ -147,6 +147,7 @@
             "test_integrations.HTTPRouteTests.test_catalog_quote_does_not_invent_a_minimum_margin_when_the_policy_is_missing",
             "test_integrations.HTTPRouteTests.test_catalog_quote_parallel_checks_share_the_render_capacity_without_overlapping",
             "test_integrations.HTTPRouteTests.test_catalog_quote_blocks_out_of_range_saved_numbers_without_a_traceback",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_drains_bounded_rejected_uploads_before_closing_the_connection",
             "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_unauthorized_or_mismatched_account_requests",
             "test_integrations.HTTPRouteTests.test_catalog_quote_does_not_accept_caller_margin_flags_without_saved_finance",
             "test_integrations.HTTPRouteTests.test_catalog_quote_saved_finance_does_not_certify_unproved_receipts",
