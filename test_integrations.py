@@ -944,8 +944,8 @@ class UsageCounterTests(unittest.TestCase):
 
 class HTTPRouteTests(unittest.TestCase):
     @staticmethod
-    def _catalog_signed_receipt(client_id, *, expires_in=300):
-        issued = int(datetime.now(timezone.utc).timestamp())
+    def _catalog_signed_receipt(client_id, *, expires_in=300, observed_before=0):
+        issued = int(datetime.now(timezone.utc).timestamp()) - observed_before
         receipt = {"schema_version": "catalog-full-receipt/v1", "client_id": client_id,
                    "seller_id": "42", "currency_id": "BRL", "item_id": "MLB100",
                    "sku": "SYNTHETIC-FULL", "observed_at": issued,
@@ -998,7 +998,8 @@ class HTTPRouteTests(unittest.TestCase):
                 "purchaseTaxTreatment": "included_in_cost", "evidenceStatus": "user_informed",
             }},
         }, [])
-        expired = self._catalog_signed_receipt(client, expires_in=-1)
+        # A structurally valid five-minute receipt, already expired five minutes ago.
+        expired = self._catalog_signed_receipt(client, observed_before=600)
         tampered = self._catalog_signed_receipt(client)
         tampered["receipt"]["receipt_quote"]["shipping_cost"] = 0
         foreign = self._catalog_signed_receipt("another-catalog-account")
