@@ -4776,13 +4776,18 @@ class Handler(BaseHTTPRequestHandler):
         email = (form.get("email", "") or "").strip().lower()
         phone_raw = (form.get("phone", "") or "").strip()
         cnpj_raw = (form.get("cnpj", "") or "").strip()
-        phone = re.sub(r"\D", "", phone_raw)
+        from signup_contact import normalize_phone
+        try:
+            phone = normalize_phone(phone_raw)
+        except ValueError:
+            _send_html(self, templates.render_self_signup("Telefone invalido. Informe DDD e numero completo, por exemplo (12) 99999-9999, ou deixe vazio.", name=name, email=email, phone=phone_raw, cnpj=cnpj_raw), 400)
+            return
         cnpj = re.sub(r"[^A-Za-z0-9]", "", cnpj_raw).upper()
         if not name or len(name) > 100 or not email or "@" not in email or len(email) > 254:
             _send_html(self, templates.render_self_signup("Informe nome e email validos.", name=name, email=email, phone=phone_raw, cnpj=cnpj_raw), 400)
             return
-        if (phone_raw and (not re.fullmatch(r"[\d\s()+.\-]+", phone_raw) or len(phone) not in (10, 11))) or (cnpj_raw and (not re.fullmatch(r"[A-Za-z\d\s./\-]+", cnpj_raw) or len(cnpj) != 14 or not cnpj[-2:].isdigit())):
-            _send_html(self, templates.render_self_signup("Informe telefone e CNPJ validos ou deixe os campos opcionais vazios.", name=name, email=email, phone=phone_raw, cnpj=cnpj_raw), 400)
+        if cnpj_raw and (not re.fullmatch(r"[A-Za-z\d\s./\-]+", cnpj_raw) or len(cnpj) != 14 or not cnpj[-2:].isdigit()):
+            _send_html(self, templates.render_self_signup("CNPJ invalido. Confira o CNPJ informado ou deixe o campo vazio; ele e opcional.", name=name, email=email, phone=phone_raw, cnpj=cnpj_raw), 400)
             return
         token = secrets.token_urlsafe(32)
         if db.save_self_signup_token(email, name, token, _client_ip(self), phone=phone, cnpj=cnpj):
