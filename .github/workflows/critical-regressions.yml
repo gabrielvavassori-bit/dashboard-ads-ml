@@ -70,6 +70,9 @@ jobs:
           python -m unittest -v
           test_integrations.HTTPRouteTests.test_comparison_readiness_uses_the_session_account_and_reports_the_held_pair
           test_integrations.HTTPRouteTests.test_online_holds_certified_kpis_and_chart_instead_of_reading_current_sql
+          test_integrations.HTTPRouteTests.test_comparison_transport_failure_is_unavailable_not_a_broken_certificate
+          test_integrations.HTTPRouteTests.test_comparison_readiness_reports_transport_failure_without_certifying_or_polling_again
+          test_integrations.HTTPRouteTests.test_consolidated_transport_failure_never_becomes_partial_or_invalid_certificate
           test_integrations.HTTPRouteTests.test_online_item_detail_uses_the_same_preserved_publication
           test_integrations.HTTPRouteTests.test_online_rejects_a_comparison_half_from_another_publication
           test_integrations.HTTPRouteTests.test_certified_comparison_keeps_returns_dependent_on_its_own_exact_receipts

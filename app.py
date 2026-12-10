@@ -1097,9 +1097,13 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
         selection = comparison_selection
         if selection is None:
             selection, _status = _certified_comparison_selection(client, requested_period)
+        if selection.get("error") == "comparison_transport_unavailable":
+            return None, selection["message"]
         if selection.get("served_certified"):
             latest_payload, cache_error = _certified_comparison_snapshot(client, advertiser_id, selection, "primary")
             if latest_payload is None:
+                if cache_error in _COMPARISON_TRANSPORT_MESSAGES:
+                    return None, cache_error
                 return None, ONLINE_CACHE_INTEGRITY_PREFIX + cache_error
             certified_selection = selection
             requested_from = selection["served"]["primary"]["date_from"]
@@ -1821,6 +1825,24 @@ def _previous_period_compact(client, advertiser_id, selected):
     return copy.deepcopy(compact)
 
 
+_COMPARISON_TRANSPORT_MESSAGES = (
+    "Tempo limite na leitura da comparação certificada. Nenhuma prova foi invalidada por esta falha de comunicação; verifique novamente.",
+    "A fonte da comparação certificada está temporariamente indisponível. Nenhum valor foi exibido; verifique novamente.",
+)
+
+
+def _comparison_transport_message(payload):
+    """Unavailable response is not evidence that a pinned certificate is corrupt."""
+    if payload.get("ok") is not False:
+        return None
+    if payload.get("error") == "agent_timeout":
+        return _COMPARISON_TRANSPORT_MESSAGES[0]
+    if (payload.get("http_status") in (502, 503, 504)
+            or payload.get("error") in {"agent_response_too_large", "agent_response_not_json", "URLError"}):
+        return _COMPARISON_TRANSPORT_MESSAGES[1]
+    return None
+
+
 def _certified_comparison_selection(client: str, period: dict, *, before: str | None = None) -> tuple[dict, int]:
     """Metadata only, scoped to the authenticated account and rolling request."""
     failure = {"ok": False, "read_only": True, "client_id": client,
@@ -1837,6 +1859,9 @@ def _certified_comparison_selection(client: str, period: dict, *, before: str | 
     if before is not None:
         params["before"] = before
     source = _fetch_dash_ads_json("/internal/dash-ads/certified-comparison", params)
+    transport_message = _comparison_transport_message(source)
+    if transport_message:
+        return {**failure, "error": "comparison_transport_unavailable", "message": transport_message}, 503
     if (source.get("client_id") != client or source.get("read_only") is not True
             or source.get("financial_values_included") is not False or source.get("requested") != requested
             or not isinstance(source.get("state"), str)
@@ -1880,6 +1905,10 @@ def _certified_comparison_selection(client: str, period: dict, *, before: str | 
 class CertifiedComparisonUnavailable(ValueError):
     """A pinned pair failed validation before the page could be delivered."""
 
+    def __init__(self, message):
+        super().__init__(message)
+        self.http_status = 503 if message in _COMPARISON_TRANSPORT_MESSAGES else 409
+
 
 def _consolidated_comparison_selection(links, period):
     """Intersect certified histories using bounded, metadata-only floor reads."""
@@ -1890,6 +1919,8 @@ def _consolidated_comparison_selection(links, period):
     for link in links:
         selection, _status = _certified_comparison_selection(str(link["client_id"]).strip(), period)
         if not selection.get("served_certified"):
+            if selection.get("error") == "comparison_transport_unavailable":
+                return {**failure, "error": selection["error"], "message": selection["message"]}, 503
             return {**failure, "error": "common_certified_pair_unavailable"}, 202
         selections[str(link["id"])] = selection
     if not selections:
@@ -1912,6 +1943,8 @@ def _consolidated_comparison_selection(links, period):
                     "accounts": selections}, 200
         selection, _status = _certified_comparison_selection(clients[ahead], period, before=cutoff)
         if not selection.get("served_certified"):
+            if selection.get("error") == "comparison_transport_unavailable":
+                return {**failure, "error": selection["error"], "message": selection["message"]}, 503
             return {**failure, "error": "common_certified_pair_unavailable"}, 202
         selections[ahead] = selection
     return {**failure, "error": "comparison_history_search_budget_exhausted"}, 503
@@ -1978,6 +2011,9 @@ def _certified_comparison_snapshot(client, advertiser_id, selection, role):
     days = (date.fromisoformat(served[role]["date_to"]) - date.fromisoformat(served[role]["date_from"])).days + 1
     payload = _fetch_dash_ads_json(f"/internal/dash-ads/certified-comparison/{publication}/{role}",
                                    {"client_id": client, "days": days})
+    transport_message = _comparison_transport_message(payload)
+    if transport_message:
+        return None, transport_message
     start, end = served[role]["date_from"], served[role]["date_to"]
     invalid = "A publicação certificada não comprovou conta, período, geração e série diária."
     try:
@@ -4248,6 +4284,9 @@ class Handler(BaseHTTPRequestHandler):
                 common = {}
                 if mode in {"7d", "15d", "30d"}:
                     common, _status = _consolidated_comparison_selection([permitted[key] for key in sorted(selected_ids)], period)
+                    if common.get("error") == "comparison_transport_unavailable":
+                        _send_html(self, templates.render_error_page(common["message"]), 503)
+                        return
                     if common.get("served_certified"):
                         period = {**period, "dateFrom": common["served"]["primary"]["date_from"],
                                   "dateTo": common["served"]["primary"]["date_to"],
@@ -4270,8 +4309,9 @@ class Handler(BaseHTTPRequestHandler):
                             try:
                                 _attach_account_period_comparison(dashboard_data, (link["client_id"] or "").strip(),
                                                                   (link["advertiser_id"] or "").strip(), period)
-                            except CertifiedComparisonUnavailable:
-                                _send_html(self, templates.render_error_page("A dupla certificada mudou ou perdeu sua comprovação. Verifique novamente."), 409)
+                            except CertifiedComparisonUnavailable as exc:
+                                message = str(exc) if exc.http_status == 503 else "A dupla certificada mudou ou perdeu sua comprovação. Verifique novamente."
+                                _send_html(self, templates.render_error_page(message), exc.http_status)
                                 return
                         else:
                             _attach_official_account_metrics(dashboard_data, (link["client_id"] or "").strip(),
@@ -4282,7 +4322,9 @@ class Handler(BaseHTTPRequestHandler):
                         gc.collect()
                     else:
                         if common.get("served_certified"):
-                            _send_html(self, templates.render_error_page("A dupla certificada mudou ou perdeu sua comprovação. Verifique novamente."), 409)
+                            transport = message in _COMPARISON_TRANSPORT_MESSAGES
+                            reason = message if transport else "A dupla certificada mudou ou perdeu sua comprovação. Verifique novamente."
+                            _send_html(self, templates.render_error_page(reason), 503 if transport else 409)
                             return
                         failures.append(link["official_store"] or link["nickname"] or link["client_id"])
                 _send_html(self, consolidated_dashboard.render(
@@ -4390,7 +4432,8 @@ class Handler(BaseHTTPRequestHandler):
                             dashboard_data, client_id, (link['advertiser_id'] or '').strip(), period
                         )
                     except CertifiedComparisonUnavailable as exc:
-                        _send_html(self, templates.render_online_cache_blocked(str(exc)), 409)
+                        page = templates.render_error_page(str(exc)) if exc.http_status == 503 else templates.render_online_cache_blocked(str(exc))
+                        _send_html(self, page, exc.http_status)
                         return
                     if not is_demo:
                         _strip_item_daily_series(dashboard_data)
