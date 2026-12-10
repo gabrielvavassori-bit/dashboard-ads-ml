@@ -47,7 +47,10 @@ ou pipeline novo. Catálogo central:2 testes OK/0,062s. Compilação/diff-check 
 Suíte completa final:460 testes OK/97,061s. Guard final por app.py, módulo e
 testes:exit0; nenhuma proteção relacionada falhou. Existem ResourceWarnings
 legados de fixtures/arquivos/sockets na suíte, não uma prova de recursos sem
-vazamentos. Revisão e CI desta revisão precisam de resultados próprios.
+vazamentos. Revisão do código fef34ca e catálogo690f894:Standards0/Spec0,
+contra a42445b no Dash e a86f97f no catálogo. Conferência dos vínculos:
+24 testes no comando local,24 no central,24 nos metadados, sem duplicação
+ou divergência de comandos. CI desta revisão ainda requer resultado próprio.
 Nenhuma chamada ML, mensagem Telegram, deploy ou escrita de preço nesta fatia.
 
 ## Estado atual — complemento de regimes detalhados
