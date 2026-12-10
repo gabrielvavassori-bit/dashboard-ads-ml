@@ -73,17 +73,60 @@ class OfflineHistoryTests(unittest.TestCase):
         script += function('chartMetricAvailable', 'renderDailyMetric')
         script += function('dailyChartBlock', 'shippingBadgeText')
         script += function('performance7dInline', 'hideMetricsFloat')
-        script += '\nconst safe=String, detailKey=()=>"x", itemDailyPending=()=>false;'
+        script += '\nconst safe=String, detailKey=()=>"x", itemDailyPending=()=>false, IS_OFFLINE=true;'
         script += '\nconst item=' + json.dumps(item) + ';const group={children:[item,item]};'
         script += '''
 const rows=dailySeriesFor(group), day=rows.find(r=>r.date==='2026-11-25');
 if(day.units!==2 || day.orders!==1 || chartMetricAvailable(day,'investment')) throw Error('aggregation');
 const weekly=performance7dInline(group);
-if(!weekly.includes('Vendas 7d (XLSX): <b>1</b>') || !weekly.includes('Visitas: <b>N/D</b>') || !weekly.includes('Conversão: <b>N/D</b>')) throw Error('weekly');
+if(!weekly.includes('Vendas 7d: <b>1</b>') || weekly.includes('Vendas 7d (XLSX)') || weekly.includes('<span>Visitas:') || weekly.includes('<span>Conversão:')) throw Error('weekly');
+const zero={...item,performance7d:{...item.performance7d,sales:{previous:0,current:0,complete:true}}};
+if(performance7dInline(zero)!=='') throw Error('unremarkable zero');
+const drop={...item,performance7d:{...item.performance7d,sales:{previous:1,current:0,complete:true}}};
+if(!performance7dInline(drop).includes('▼ 100%')) throw Error('meaningful drop');
 const modal=dailyChartBlock(group);
 if(!modal.includes('Desempenho diario do produto — XLSX') || modal.includes('data-chart-metric="investment"')) throw Error('modal');
 '''
-        subprocess.run(['node', '-e', script], check=True, capture_output=True, text=True, encoding='utf-8')
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, encoding='utf-8')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_revenue_breaks_only_its_own_day_and_keeps_other_line_segments(self):
+        missing = self.read([("a", "23 de novembro de 2026 09:00 hs.", "1", "")],
+                            start="2026-11-21", end="2026-11-25")
+        present = self.read([("b", "22 de novembro de 2026 09:00 hs.", "1", "10"),
+                             ("c", "23 de novembro de 2026 10:00 hs.", "1", "20"),
+                             ("d", "24 de novembro de 2026 09:00 hs.", "1", "30")],
+                            start="2026-11-21", end="2026-11-25")
+        rows = account_series([missing, present])
+        day = next(row for row in rows if row["date"] == "2026-11-23")
+        self.assertEqual(day["units"], 2)
+        self.assertIsNone(day["revenue"])
+        page = dashboard.render_dashboard({"kpis": {}, "items": [missing, present],
+            "meta": {"period": {"dateFrom": "2026-11-21", "dateTo": "2026-11-25"}},
+            "accountDailySeries": rows})
+        def function(start, end):
+            return page[page.index('    function ' + start):page.index('    function ' + end)]
+        script = 'const DATA={}; const brl=String, pct=String, num=String, safe=String, periodComparisonInline=()=>"";\n'
+        script += function('chartDateLabel', 'campaignConfigFor')
+        script += function('smoothChartPath', 'showDailyTooltip')
+        script += '\nconst rows=' + json.dumps(rows) + ';\n'
+        script += '''
+const summary={textContent:''}, canvas={innerHTML:''}, comparison={innerHTML:'',textContent:''};
+const root={dataset:{chartSeries:encodeURIComponent(JSON.stringify(rows)),targetRoas:'',campaignBudget:''},
+  querySelector:selector=>selector==='.chart-summary'?summary:selector==='.chart-canvas'?canvas:comparison,
+  querySelectorAll:()=>[]};
+renderDailyMetric(root,'revenue');
+const line=canvas.innerHTML.match(/<path d="([^"]*)" fill="none" stroke="#7f56d9"/);
+if(!line || (line[1].match(/M /g)||[]).length!==2 || !summary.textContent.includes('N/D nao e zero')) throw Error('missing day must not erase valid segments');
+if(canvas.innerHTML.includes('NaN') || canvas.innerHTML.includes('chart-average-line') || canvas.innerHTML.split('>N/D</text>').length!==2 || canvas.innerHTML.includes('>*</text>')) throw Error('unknown revenue was used as zero');
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, encoding='utf-8')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_offline_price_excludes_online_snapshot_disclaimer(self):
+        page = dashboard.render_dashboard({"kpis": {}, "items": [], "meta": {}})
+        self.assertEqual(page.count("IS_OFFLINE ? '' : '<div class=\"muted\">preço no snapshot Ads; não é consulta da promoção ativa</div>'"), 2)
+        self.assertIn("IS_OFFLINE ? '' : `<div class=\"muted\">", page)
 
 
 if __name__ == "__main__":

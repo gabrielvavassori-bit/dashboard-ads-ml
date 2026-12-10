@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import gerar_dashboard_ads_ml as dashboard
+from offline_history import account_series
 
 
 class OfflineImportTests(unittest.TestCase):
@@ -87,6 +88,53 @@ class OfflineImportTests(unittest.TestCase):
         self.assertEqual(audit["salesRowsWithoutRevenue"], 2)
         self.assertEqual(sum(item["productRevenue"] for item in sales.values()), 0)
         self.assertTrue(all(item["salesCoverageComplete"] is False for item in sales.values()))
+
+    def test_matching_bundle_total_allocates_reported_item_prices_once(self):
+        headers = {
+            1: "N.º de venda", 2: "Data de venda", 4: "Estado",
+            6: "Pacote de diversos produtos", 8: "Unidades",
+            9: "Receita por produtos (BRL)", 23: "SKU", 24: "# de anúncio",
+            26: "Título do anúncio", 28: "Preço unitário de venda do anúncio (BRL)",
+        }
+        date = "23 de novembro de 2026 16:34 hs."
+        rows = [
+            (6, headers),
+            (50, {1: "package", 2: date, 4: "Pacote de 2 produtos", 9: "99.8"}),
+            (51, {1: "item-a", 2: date, 6: "Sim", 8: "1", 9: "", 23: "A", 24: "MLB1", 26: "A", 28: "69.9"}),
+            (52, {1: "item-b", 2: date, 6: "Sim", 8: "1", 9: "", 23: "B", 24: "MLB2", 26: "B", 28: "29.9"}),
+        ]
+        audit = {}
+        with patch.object(dashboard, "read_sheet", return_value=rows):
+            sales = dashboard.read_raw_sales("unused", date_from="2026-11-23", date_to="2026-11-23", audit=audit)
+        self.assertAlmostEqual(sales["MLB1"]["productRevenue"], 69.9)
+        self.assertAlmostEqual(sales["MLB2"]["productRevenue"], 29.9)
+        self.assertEqual(audit["unallocatedRevenue"], 0)
+        self.assertEqual(audit["salesRowsWithoutRevenue"], 0)
+        day = account_series(sales.values())[0]
+        self.assertAlmostEqual(day["revenue"], 99.8)
+        self.assertEqual(day["units"], 2)
+        self.assertEqual(day["orders"], 2)
+
+    def test_bundle_total_mismatch_stays_unallocated(self):
+        headers = {
+            1: "N.º de venda", 2: "Data de venda", 4: "Estado",
+            6: "Pacote de diversos produtos", 8: "Unidades",
+            9: "Receita por produtos (BRL)", 23: "SKU", 24: "# de anúncio",
+            26: "Título do anúncio", 28: "Preço unitário de venda do anúncio (BRL)",
+        }
+        date = "23 de novembro de 2026 16:34 hs."
+        rows = [
+            (6, headers),
+            (50, {1: "package", 2: date, 4: "Pacote de 2 produtos", 9: "90"}),
+            (51, {1: "item-a", 2: date, 6: "Sim", 8: "1", 9: "", 23: "A", 24: "MLB1", 26: "A", 28: "69.9"}),
+            (52, {1: "item-b", 2: date, 6: "Sim", 8: "1", 9: "", 23: "B", 24: "MLB2", 26: "B", 28: "29.9"}),
+        ]
+        audit = {}
+        with patch.object(dashboard, "read_sheet", return_value=rows):
+            sales = dashboard.read_raw_sales("unused", date_from="2026-11-23", date_to="2026-11-23", audit=audit)
+        self.assertEqual(audit["unallocatedRevenue"], 90)
+        self.assertEqual(audit["salesRowsWithoutRevenue"], 2)
+        self.assertTrue(all(not item["salesCoverageComplete"] for item in sales.values()))
 
     def test_ctr_ads_low_requires_1000_complete_impressions_and_under_three_percent(self):
         headers = {

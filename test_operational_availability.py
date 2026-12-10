@@ -398,7 +398,7 @@ class OperationalAvailabilityTests(unittest.TestCase):
         self.assertIn("chartMetricAvailable", html)
         self.assertIn("N/D — sem dados", html)
         self.assertIn("hasPartial ? '' : averageLine", html)
-        self.assertIn("hasPartial ? '' : smoothChartPath(points)", html)
+        self.assertIn("!offline && hasPartial ? '' : segments.map(indices =>", html)
 
     def test_empty_cache_not_presented_as_zero(self):
         with patch.object(app, "_fetch_dash_ads_json", return_value={"ok": False}):
