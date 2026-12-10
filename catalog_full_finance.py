@@ -172,6 +172,42 @@ def _sku_profile_revision(profile, sku):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def check_receipt_pair(profile, payload, secret, render_slot, *, read_current_profile):
+    """Evaluate exactly two bound offers; never release a partial pair or prices."""
+    try:
+        envelopes = payload.get("offer_receipts")
+        if (not isinstance(envelopes, list) or len(envelopes) != 2
+                or any(key in payload for key in ("receipt", "receipt_signature", "receipt_payload"))):
+            raise QuoteGap("two_offer_receipts_required")
+        receipts = []
+        for envelope in envelopes:
+            if (not isinstance(envelope, dict)
+                    or envelope.get("client_id") != payload["client_id"]
+                    or envelope.get("seller_id") != payload["seller_id"]):
+                raise QuoteGap("two_offer_account_binding_invalid")
+            receipts.append(_verified_receipt(envelope, secret))
+        if receipts[0]["item_id"] == receipts[1]["item_id"]:
+            raise QuoteGap("two_distinct_offers_required")
+        checks = [check_receipt_margin(profile, envelope, secret, render_slot,
+                                      read_current_profile=read_current_profile) for envelope in envelopes]
+        if any(check.get("evaluated") is not True for check in checks):
+            return {"evaluated": False, "data_gaps": sorted({
+                gap for check in checks if check.get("evaluated") is not True
+                for gap in check.get("data_gaps", [])})}
+        current_profile = read_current_profile()
+        for envelope, receipt, check in zip(envelopes, receipts, checks):
+            if _sku_profile_revision(current_profile, receipt["sku"]) != check["financial_input_revision"]:
+                raise QuoteGap("financial_inputs_changed_during_evaluation")
+            _verified_receipt(envelope, secret)
+        return {"evaluated": True, "margin_eligible": all(check["margin_eligible"] for check in checks),
+                "offers": [{"item_id": receipt["item_id"], **check} for receipt, check in zip(receipts, checks)],
+                "data_gaps": ["commercial_quote_context_pending"]}
+    except QuoteGap as exc:
+        return {"evaluated": False, "data_gaps": [str(exc)]}
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return {"evaluated": False, "data_gaps": ["financial_model_unavailable"]}
+
+
 def check_receipt_margin(profile, payload, secret, render_slot, *, read_current_profile):
     """Return only a margin verdict, never a price or a financial certification."""
     try:

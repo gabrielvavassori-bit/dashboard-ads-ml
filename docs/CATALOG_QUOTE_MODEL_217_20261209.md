@@ -2,6 +2,54 @@
 
 Implementação parcial na branch isolada `codex/catalog-full-quote-217`. Não integra os deploys agente `39c5fa3` e Dash `9ac80e3`, não conclui a #217 e não altera preços.
 
+## Complemento — avaliação financeira conjunta de duas ofertas (10/12 UTC)
+
+O POST interno existente aceita offer_receipts com exatamente dois envelopes
+assinados, distintos por MLB e vinculados à mesma conta/seller autenticados.
+Não aceita misturar recibo individual com o par. Cada oferta usa seu SKU e
+as entradas salvas do mesmo snapshot de perfil; tarifa/frete vêm dos próprios
+recibos. A fórmula continua sendo a versão existente do painel executada na
+VM limitada, sem fórmula fiscal Python ou tabela nova.
+
+O conjunto só recebe evaluated=true se ambas as avaliações forem válidas.
+margin_eligible só é true quando ambas atingem suas margens mínimas salvas.
+Depois da segunda avaliação, revalida os dois SKUs no perfil atual e os dois
+prazos originais. Mudança no primeiro SKU ou expiração do primeiro recibo durante
+a segunda avaliação invalida o conjunto; não retorna uma metade utilizável.
+O semáforo existente limita cada processo externo; não há worker ou fila novos.
+
+RED inicial no HTTP: offer_receipts retornava official_receipt_missing.
+GREEN sintético: preços 80 e110, custo40, tarifa8/frete8 e DAS informado6%:
+a primeira margem é24%; a segunda é43,0909...%. Política mínima24 aprova o
+conjunto no modelo;24,01 recusa a primeira e o conjunto, sem esconder o resultado
+da segunda. Não há escolha automática de aumento nem sugestão arbitrária.
+
+Quatro testes HTTP cobrem a avaliação conjunta, cardinalidade/identidade/
+assinatura/expiração, alteração do primeiro custo durante o segundo processo
+e vencimento do primeiro recibo durante o segundo processo. Mutação controlada
+local removendo a revalidação final produziu três falhas esperadas (custo e dois
+limites de expiração); proteção restaurada:2 testes OK/1,568s. A corrida usa
+alteração por HTTP no banco temporário e a fronteira de subprocesso; não toca
+cliente real. O teste de margem executa o modelo Node real; o de relógio testa
+somente o limite temporal com saída sintética do processo externo.
+
+Este é um par de verificações financeiras, NÃO uma proposta Catalog Full
+completa ou autorização de preço. Continua strategy_without_values,
+price_quotes=[], financial_quotes_verified=false e executed=false. Identidade
+física/equivalência, estoque Full, promoção, subsídio, competitividade, pisos e
+fontes comerciais atuais ainda precisam compor a proposta final. A regra central
+de frete por endpoint candidato permanece requisito para aprovação real, não
+é considerada satisfeita por esta simulação. A skill financeira carregou os
+cinco registries pelo conector atual; nenhum valor histórico foi aplicado.
+
+REGRESSION-001 local/central e o CI existente recebem os quatro testes, sem ID
+ou pipeline novo. Catálogo central:2 testes OK/0,062s. Compilação/diff-check OK.
+Suíte completa final:460 testes OK/97,061s. Guard final por app.py, módulo e
+testes:exit0; nenhuma proteção relacionada falhou. Existem ResourceWarnings
+legados de fixtures/arquivos/sockets na suíte, não uma prova de recursos sem
+vazamentos. Revisão e CI desta revisão precisam de resultados próprios.
+Nenhuma chamada ML, mensagem Telegram, deploy ou escrita de preço nesta fatia.
+
 ## Estado atual — complemento de regimes detalhados
 
 O complemento atual aceita Simples, Real e Presumido somente com entradas

@@ -4695,8 +4695,9 @@ class Handler(BaseHTTPRequestHandler):
         gap = "financial_profile_missing" if not profile else "financial_quote_producer_pending"
         check = {"evaluated": False}
         if profile:
-            from catalog_full_finance import check_receipt_margin
-            check = check_receipt_margin(
+            from catalog_full_finance import check_receipt_margin, check_receipt_pair
+            evaluate = check_receipt_pair if "offer_receipts" in payload else check_receipt_margin
+            check = evaluate(
                 profile, payload, expected, _online_dashboard_semaphore,
                 read_current_profile=lambda: db.get_intelligence_finance_cache(
                     links[0]["user_id"], client_id, include_sale_costs=False)["profile"],

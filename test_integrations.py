@@ -996,6 +996,153 @@ class HTTPRouteTests(unittest.TestCase):
         return {"client_id": client_id, "seller_id": "42", "receipt": receipt,
                 "receipt_signature": HTTPRouteTests._catalog_receipt_signature(receipt)}
 
+    @staticmethod
+    def _catalog_signed_pair(client):
+        first = HTTPRouteTests._catalog_signed_receipt(client)
+        second = HTTPRouteTests._catalog_signed_receipt(client)
+        second["receipt"].update(item_id="MLB200", sku="SYNTHETIC-OUTSIDE")
+        second["receipt"]["receipt_quote"].update(price=110, receipt_before_cost_tax=94)
+        second["receipt_signature"] = HTTPRouteTests._catalog_receipt_signature(second["receipt"])
+        return {"client_id": client, "seller_id": "42", "offer_receipts": [first, second]}
+
+    def test_catalog_quote_evaluates_two_distinct_offers_against_one_saved_profile(self):
+        client = "catalog-pair-margin"
+        owner, _ = self._login_cookie("catalog-pair-margin@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        payload = self._catalog_signed_pair(client)
+        # Independent scenarios: first margin 19.20 / 80 = 24%; second
+        # margin 47.40 / 110 > 43.09%. A pair must not hide the lower margin.
+        for minimum, pair_eligible in ((24, True), (24.01, False)):
+            fiscal = {"taxRegime": "simple", "simpleTaxRate": 6,
+                      "minimumMarginPercent": minimum, "icmsStDecision": "included_in_cost",
+                      "evidenceStatus": "user_informed"}
+            db.upsert_intelligence_finance_cache(owner, client, {
+                "costBySku": {"SYNTHETIC-FULL": 40, "SYNTHETIC-OUTSIDE": 40},
+                "fiscalBySku": {"SYNTHETIC-FULL": fiscal, "SYNTHETIC-OUTSIDE": fiscal},
+            }, [])
+            result = self._post_json("/internal/catalog-full/quote", payload,
+                                     {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+            with self.subTest(minimum=minimum):
+                check = result["model_check"]
+                self.assertTrue(check["evaluated"], result)
+                self.assertEqual(check["margin_eligible"], pair_eligible)
+                self.assertEqual([offer["item_id"] for offer in check["offers"]], ["MLB100", "MLB200"])
+                self.assertEqual([offer["margin_eligible"] for offer in check["offers"]], [pair_eligible, True])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_rejects_an_unbound_or_incomplete_pair_before_model_access(self):
+        client = "catalog-pair-binding"
+        owner, _ = self._login_cookie(client + "@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {"costBySku": {"SYNTHETIC-FULL": 40}}, [])
+        pair = self._catalog_signed_pair(client)
+        first, second = pair["offer_receipts"]
+        for label in ("none", "empty", "one", "three", "duplicate", "foreign", "tampered", "expired", "mixed"):
+            with self.subTest(case=label):
+                payload = json.loads(json.dumps(pair))
+                if label in ("none", "empty", "one", "three", "duplicate"):
+                    payload["offer_receipts"] = {"none": None, "empty": [], "one": [first],
+                        "three": [first, second, first], "duplicate": [first, first]}[label]
+                elif label == "mixed":
+                    payload.update(first)
+                else:
+                    envelope = payload["offer_receipts"][1]
+                    if label == "foreign":
+                        envelope["client_id"] = "other-account"
+                        envelope["receipt"]["client_id"] = "other-account"
+                    elif label == "tampered":
+                        envelope["receipt"]["receipt_quote"]["shipping_cost"] = 0
+                    else:
+                        envelope["receipt"]["observed_at"] -= 1000
+                        envelope["receipt"]["expires_at"] -= 1000
+                    if label != "tampered":
+                        envelope["receipt_signature"] = self._catalog_receipt_signature(envelope["receipt"])
+                with patch("catalog_full_finance.subprocess.run", side_effect=AssertionError("unbound pair reached model")):
+                    result = self._post_json("/internal/catalog-full/quote", payload,
+                        {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                self.assertFalse(result["model_check"]["evaluated"], result)
+                self.assertNotIn("offers", result["model_check"])
+                self.assertNotIn("margin_eligible", result["model_check"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_rechecks_the_first_offer_after_the_second_model_finishes(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        client = "catalog-pair-profile-race"
+        owner, cookie = self._login_cookie(client + "@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+        self._post_json("/api/finance-profile", {"skuChanges": [
+            {"sku": sku, "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}
+            for sku in ("SYNTHETIC-FULL", "SYNTHETIC-OUTSIDE")]}, {"Cookie": cookie})
+        second_started, release = threading.Event(), threading.Event()
+        real_run, invocations = subprocess.run, []
+
+        def external_model(*args, **kwargs):
+            invocations.append(True)
+            if len(invocations) == 2:
+                second_started.set()
+                if not release.wait(5):
+                    raise TimeoutError("synthetic second model not released")
+            return real_run(*args, **kwargs)
+
+        with patch("catalog_full_finance.subprocess.run", side_effect=external_model):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(self._post_json, "/internal/catalog-full/quote", self._catalog_signed_pair(client),
+                                     {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                try:
+                    self.assertTrue(second_started.wait(5), "pair did not reach the second external model")
+                    self._post_json("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                        "cost": 41, "expectedCost": 40, "fiscal": fiscal, "expectedFiscal": fiscal}]},
+                        {"Cookie": cookie})
+                finally:
+                    release.set()
+                result = future.result(timeout=10)
+        self.assertFalse(result["model_check"]["evaluated"], result)
+        self.assertIn("financial_inputs_changed_during_evaluation", result["data_gaps"])
+        self.assertNotIn("offers", result["model_check"])
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["financial_quotes_verified"])
+
+    def test_catalog_quote_rechecks_the_first_deadline_after_the_second_model_finishes(self):
+        client = "catalog-pair-expiry-race"
+        owner, _ = self._login_cookie(client + "@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+        db.upsert_intelligence_finance_cache(owner, client, {
+            "costBySku": {"SYNTHETIC-FULL": 40, "SYNTHETIC-OUTSIDE": 40},
+            "fiscalBySku": {"SYNTHETIC-FULL": fiscal, "SYNTHETIC-OUTSIDE": fiscal}}, [])
+        pair = self._catalog_signed_pair(client)
+        first = pair["offer_receipts"][0]
+        first["receipt"]["expires_at"] = first["receipt"]["observed_at"] + 30
+        first["receipt_signature"] = self._catalog_receipt_signature(first["receipt"])
+        for offset, evaluated in ((-.001, True), (0, False), (1, False)):
+            with self.subTest(expiry_offset=offset):
+                clock, invocations = [first["receipt"]["observed_at"] + 1], []
+
+                def external_model(*args, **kwargs):
+                    invocations.append(True)
+                    if len(invocations) == 2:
+                        clock[0] = first["receipt"]["expires_at"] + offset
+                    return subprocess.CompletedProcess(args[0], 0,
+                        stdout='{"available":true,"margin":99}', stderr="")
+
+                with patch("catalog_full_finance.time.time", side_effect=lambda: clock[0]), \
+                        patch("catalog_full_finance.subprocess.run", side_effect=external_model):
+                    result = self._post_json("/internal/catalog-full/quote", pair,
+                        {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                self.assertIs(result["model_check"]["evaluated"], evaluated, result)
+                if not evaluated:
+                    self.assertIn("official_receipt_expired_or_invalid", result["data_gaps"])
+                    self.assertNotIn("offers", result["model_check"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["executed"])
+
     def test_catalog_quote_checks_saved_margin_with_the_existing_model_without_releasing_prices(self):
         client = "catalog-quote-model"
         owner, _ = self._login_cookie("catalog-quote-model@example.com")
