@@ -760,6 +760,34 @@ def read_raw_sales(sales_file, *, date_from=None, date_to=None, audit=None):
     title_col = header["Título do anúncio"]
     unit_price_col = header["Preço unitário de venda do anúncio (BRL)"]
     order_col = header.get("N.º de venda")
+    status_col = header.get("Estado")
+    bundle_col = header.get("Pacote de diversos produtos")
+    bundle_revenue_by_row = {}
+    allocated_bundle_rows = set()
+    if status_col and bundle_col:
+        for index, (parent_number, parent) in enumerate(sales_rows):
+            match = re.fullmatch(r"Pacote de (\d+) produtos?", text(parent.get(status_col)), re.IGNORECASE)
+            if not match or text(parent.get(code_col)):
+                continue
+            parent_revenue = reported_nonnegative(parent.get(revenue_col))
+            count = int(match.group(1))
+            children = sales_rows[index + 1:index + 1 + count]
+            if parent_revenue is None or len(children) != count:
+                continue
+            allocated = []
+            for child_number, child in children:
+                units = reported_nonnegative(child.get(units_col))
+                price = reported_nonnegative(child.get(unit_price_col))
+                if (text(child.get(bundle_col)).lower() != "sim"
+                        or text(child.get(date_col)) != text(parent.get(date_col))
+                        or not text(child.get(code_col)).startswith("MLB")
+                        or reported_nonnegative(child.get(revenue_col)) is not None
+                        or units is None or units <= 0 or price is None):
+                    break
+                allocated.append((child_number, round(units * price * 100)))
+            if len(allocated) == count and sum(value for _, value in allocated) == round(parent_revenue * 100):
+                bundle_revenue_by_row.update((child_number, value / 100) for child_number, value in allocated)
+                allocated_bundle_rows.add(parent_number)
     observations = {}
     start = datetime.fromisoformat(date_from).date() if date_from else None
     cutoff = datetime.fromisoformat(date_to).date() if date_to else None
@@ -778,6 +806,8 @@ def read_raw_sales(sales_file, *, date_from=None, date_to=None, audit=None):
             continue
         code = text(row.get(code_col))
         if not code or not code.startswith("MLB"):
+            if row_number in allocated_bundle_rows:
+                continue
             extra_revenue = reported_nonnegative(row.get(revenue_col))
             if extra_revenue and (date_from or date_to):
                 extra_date = parse_ml_datetime(text(row.get(date_col)))
@@ -790,6 +820,8 @@ def read_raw_sales(sales_file, *, date_from=None, date_to=None, audit=None):
         units = reported_nonnegative(row.get(units_col))
         unit_price = number(row.get(unit_price_col))
         product_revenue = reported_nonnegative(row.get(revenue_col))
+        if product_revenue is None:
+            product_revenue = bundle_revenue_by_row.get(row_number)
         if units is None:
             raise ValueError(f"Unidades ausentes/invalidas na linha {row_number} de Vendas BR.")
         sale_date = text(row.get(date_col))
@@ -896,6 +928,7 @@ def read_raw_sales(sales_file, *, date_from=None, date_to=None, audit=None):
             "unallocatedRevenue": unallocated_revenue,
             "unallocatedRevenueRows": unallocated_revenue_rows,
             "salesRowsWithoutRevenue": rows_without_revenue,
+            "reconciledBundleRows": len(allocated_bundle_rows),
             "firstObservedSale": first_observed.isoformat() if first_observed else "",
             "lastObservedSale": last_observed.isoformat() if last_observed else "",
             "multiSkuMlbCount": sum(item["skuIsReference"] for item in sales.values()),
@@ -3938,7 +3971,8 @@ def render_dashboard(data):
       }}
       const width = 1040, height = metric === 'tacos' ? 360 : 300, left = 76, right = 28, top = 48, bottom = 52;
       const chartW = width - left - right, chartH = height - top - bottom;
-      const scale = chartScale(reference > 0 ? [...values, reference] : values, metric);
+      const scaleValues = offline ? values.filter((_, index) => chartMetricAvailable(rows[index], metric)) : values;
+      const scale = chartScale(reference > 0 ? [...scaleValues, reference] : scaleValues, metric);
       const range = Math.max(.0001, scale.max - scale.min);
       const step = chartW / Math.max(rows.length, 1);
       const x = index => left + step * index + step / 2;
@@ -3966,12 +4000,24 @@ def render_dashboard(data):
         const barY = y(values[index]);
         return `<rect class="chart-bar" x="${{(x(index)-barWidth/2).toFixed(1)}}" y="${{barY.toFixed(1)}}" width="${{barWidth.toFixed(1)}}" height="${{Math.max(0, top+chartH-barY).toFixed(1)}}" rx="${{Math.min(7,barWidth/3).toFixed(1)}}" fill="${{config.color}}" fill-opacity=".46"/>`;
       }}).join('');
-      const trendValues = lineOnly ? values : movingAverage(values);
-      const points = trendValues.map((value,index) => [x(index), y(value)]);
-      const path = hasPartial ? '' : smoothChartPath(points);
-      const area = lineOnly && path ? `${{path}} L ${{x(rows.length-1).toFixed(1)}} ${{(top+chartH).toFixed(1)}} L ${{x(0).toFixed(1)}} ${{(top+chartH).toFixed(1)}} Z` : '';
+      const points = values.map((value,index) => [x(index), y(value)]);
+      const segments = [];
+      let currentSegment = [];
+      rows.forEach((row, index) => {{
+        if (!chartMetricAvailable(row, metric)) {{
+          if (currentSegment.length) segments.push(currentSegment);
+          currentSegment = [];
+        }} else currentSegment.push(index);
+      }});
+      if (currentSegment.length) segments.push(currentSegment);
+      const path = !offline && hasPartial ? '' : segments.map(indices => {{
+        const segmentValues = indices.map(index => values[index]);
+        const trendValues = lineOnly ? segmentValues : movingAverage(segmentValues);
+        return smoothChartPath(indices.map((index, offset) => [x(index), y(trendValues[offset])]));
+      }}).filter(Boolean).join(' ');
+      const area = lineOnly && !hasPartial && path ? `${{path}} L ${{x(rows.length-1).toFixed(1)}} ${{(top+chartH).toFixed(1)}} L ${{x(0).toFixed(1)}} ${{(top+chartH).toFixed(1)}} Z` : '';
       const dots = lineOnly ? points.map((point,index) => chartMetricAvailable(rows[index], metric) ? `<circle cx="${{point[0].toFixed(1)}}" cy="${{point[1].toFixed(1)}}" r="4" fill="#fff" stroke="${{rows[index].partial ? '#b45309' : config.color}}" stroke-width="2"/>` : '').join('') : '';
-      const partialMarks = rows.map((row,index) => hasPartial && row.partial ? `<text x="${{x(index)}}" y="${{top+12}}" text-anchor="middle" fill="#92400e" font-size="12">${{chartMetricAvailable(row, metric) ? '*' : 'N/D'}}</text>` : '').join('');
+      const partialMarks = rows.map((row,index) => hasPartial && row.partial && (!offline || !chartMetricAvailable(row, metric)) ? `<text x="${{x(index)}}" y="${{top+12}}" text-anchor="middle" fill="#92400e" font-size="12">${{chartMetricAvailable(row, metric) ? '*' : 'N/D'}}</text>` : '').join('');
       const extremes = metric === 'tacos' ? rows.map((row,index) => {{
         const actual = Number(row.tacos || 0);
         if (actual <= scale.max) return '';
@@ -5948,7 +5994,7 @@ def render_dashboard(data):
         <td>${{groupedAbcBadge('MLBU', accountGroupAbc.mlbu.get(String(item.detailId || '')))}}</td>
         <td class="text-cell">${{num(item.campaignCount)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div>${{campaignConfigInline(item)}}</td>
         <td class="text-cell">${{safe(item.parentId)}} · ${{num(item.optionCount)}} opcao(oes)<div class="muted">${{safe(item.catalogLabel)}}</div></td>
-        <td class="num">${{currentOfferPrice(item) ? brl(currentOfferPrice(item)) : '-'}}<div class="muted">preço no snapshot Ads; não é consulta da promoção ativa</div><div class="muted">${{item.lastSalePrice ? 'ultima venda: ' + brl(item.lastSalePrice) : ''}}</div>${{priceMetaLine(item, 'media vendida')}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
+        <td class="num">${{currentOfferPrice(item) ? brl(currentOfferPrice(item)) : '-'}}${{IS_OFFLINE ? '' : '<div class="muted">preço no snapshot Ads; não é consulta da promoção ativa</div>'}}<div class="muted">${{item.lastSalePrice ? 'ultima venda: ' + brl(item.lastSalePrice) : ''}}</div>${{priceMetaLine(item, 'media vendida')}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
         <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{revenueText(item)}}</td><td class="metrics-7d-cell">${{performance7dInline(item.children || [item])}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
         <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td><td class="num">${{ctrText(item)}}</td><td class="num">${{cvrText(item)}}</td><td class="num">${{tacosText(item)}}</td><td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
       </tr>`;
@@ -5982,7 +6028,7 @@ def render_dashboard(data):
         <td><span class="summary-chip">SKU PAI</span></td>
         <td class="text-cell">${{num(summary.campaignCount || 0)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div></td>
         <td class="text-cell">${{num(familyCount)}} família(s) · ${{num(variationCount)}} MLBU(s)<div class="muted">${{num(mlbCount)}} MLB(s)</div></td>
-        <td class="num">${{currentOfferPrice(item) ? brl(currentOfferPrice(item)) : '-'}}<div class="muted">preço no snapshot Ads; não é consulta da promoção ativa</div><div class="muted">${{item.lastSalePrice ? 'ultima venda: ' + brl(item.lastSalePrice) : ''}}</div>${{priceMetaLine(item,'media vendida')}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
+        <td class="num">${{currentOfferPrice(item) ? brl(currentOfferPrice(item)) : '-'}}${{IS_OFFLINE ? '' : '<div class="muted">preço no snapshot Ads; não é consulta da promoção ativa</div>'}}<div class="muted">${{item.lastSalePrice ? 'ultima venda: ' + brl(item.lastSalePrice) : ''}}</div>${{priceMetaLine(item,'media vendida')}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
         <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{revenueText(item)}}</td><td class="metrics-7d-cell">${{performance7dInline(children)}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
         <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td><td class="num">${{ctrText(item)}}</td><td class="num">${{cvrText(item)}}</td><td class="num">${{tacosText(item)}}</td><td class="num">${{(item.roas || 0).toLocaleString('pt-BR', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</td>
       </tr>`;
@@ -6207,7 +6253,7 @@ def render_dashboard(data):
         <td><span class="${{abcClass(abcValue)}}">${{abcPrefix}} ${{abcValue || 'C'}}</span></td>
         <td class="text-cell">${{safe(item.campaign || item.adsCampaigns || 'Sem campanha')}}<div class="muted">${{safe(item.campaignStatus || '')}}</div>${{campaignMode ? '' : campaignConfigInline(item)}}</td>
         <td class="text-cell">${{safe(item.conditionLabel || 'Sem vinculo MLBU')}}<div class="muted">${{safe(item.catalogLabel || '')}}</div></td>
-        <td class="num">${{currentOfferPrice(item) ? brl(currentOfferPrice(item)) : 'N/D'}}<div class="muted">${{['verified_legacy_multisku', 'verified_official_quote'].includes(item.priceStatus) ? 'preço efetivo oficial do MLB; validado ' + safe(item.priceUpdatedAt) : item.priceStatus === 'pending_legacy_quote' ? 'preço atual pendente de revalidação da API' : 'preço no snapshot Ads; não é consulta da promoção ativa'}}</div><div class="muted">${{item.lastSalePrice ? 'ultima venda: ' + brl(item.lastSalePrice) : ''}}</div>${{priceMetaLine(item, 'media vendida')}}${{historicalGrossProfitHtml(item)}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
+        <td class="num">${{currentOfferPrice(item) ? brl(currentOfferPrice(item)) : 'N/D'}}${{IS_OFFLINE ? '' : `<div class="muted">${{['verified_legacy_multisku', 'verified_official_quote'].includes(item.priceStatus) ? 'preço efetivo oficial do MLB; validado ' + safe(item.priceUpdatedAt) : item.priceStatus === 'pending_legacy_quote' ? 'preço atual pendente de revalidação da API' : 'preço no snapshot Ads; não é consulta da promoção ativa'}}</div>`}}<div class="muted">${{item.lastSalePrice ? 'ultima venda: ' + brl(item.lastSalePrice) : ''}}</div>${{priceMetaLine(item, 'media vendida')}}${{historicalGrossProfitHtml(item)}}<div class="muted">${{item.lastSaleDate ? safe(formatLastSaleDate(item.lastSaleDate)) : ''}}</div></td>
         <td class="num">${{num(item.orders || 0)}}</td><td class="num">${{num(item.units || 0)}}</td><td class="num">${{revenueText(item)}}</td><td class="metrics-7d-cell">${{performance7dInline(item)}}</td><td class="num">${{brl(item.adsRevenue || 0)}}</td><td class="num">${{brl(item.investment || 0)}}</td>
         <td class="num">${{brl(item.cpc || 0)}}<div class="muted">max ${{brl(item.maxCpc || 0)}}</div></td>
         <td class="num">${{ctrText(item)}}<div class="muted">${{safe(item.ctrClass || '')}}</div></td><td class="num">${{cvrText(item)}}<div class="muted">${{safe(item.cvrClass || '')}}</div></td>
@@ -6259,6 +6305,11 @@ def render_dashboard(data):
         const signed = value => `${{value > 0 ? '+' : value < 0 ? '−' : ''}}${{formatted(Math.abs(value))}}`;
         const suffix = points ? '%' : '';
         return `<span>${{label}}</span><span>${{previous === null ? 'N/D' : formatted(previous) + suffix}}</span><b>${{current === null ? 'N/D' : formatted(current) + suffix}}</b><span class="${{difference < 0 ? 'down' : difference > 0 ? 'up' : ''}}">${{difference === null ? 'N/D' : signed(difference) + (points ? ' pp' : '')}}</span><span class="${{variation < 0 ? 'down' : variation > 0 ? 'up' : ''}}">${{variation === null ? 'N/D' : signed(variation) + (points ? ' pp' : '%')}}</span>`;
+      }}
+      if (IS_OFFLINE) {{
+        if (sales === null || (sales === 0 && !priorSales)) return '';
+        const offlineTip = `<strong>Vendas por anúncio no arquivo</strong><div class="metrics-float-period">Atual: ${{dateLabel(first?.current_from)}} a ${{dateLabel(first?.date_to)}}<br>Anterior: ${{dateLabel(first?.date_from)}} a ${{dateLabel(first?.previous_to)}}</div><div class="metrics-float-note">Dias sem linhas no XLSX não comprovam ausência de vendas na conta.</div>`;
+        return `<div class="metrics-7d" tabindex="0" aria-label="Comparação de vendas dos últimos 7 dias" data-metrics-tip="${{encodeURIComponent(offlineTip)}}"><span>Vendas 7d: <b>${{formatted(sales)}}</b>${{trend(sales, priorSales)}}</span></div>`;
       }}
       const tip = `<strong>Em comparação ao período anterior:</strong><div class="metrics-float-period">Atual: ${{dateLabel(first?.current_from)}} a ${{dateLabel(first?.date_to)}}<br>Anterior: ${{dateLabel(first?.date_from)}} a ${{dateLabel(first?.previous_to)}}</div><div class="metrics-float-grid"><span></span><span class="muted">Anterior</span><span class="muted">Atual</span><span class="muted">Diferença</span><span class="muted">Variação</span>${{tipRow('Visitas', visits, priorVisits)}}${{tipRow('Vendas', sales, priorSales)}}${{tipRow('Conversão', conversion, priorConversion, true)}}</div><div class="metrics-float-note">Vendas = pedidos. Conversão = pedidos ÷ visitas. A diferença da conversão é em pontos percentuais. N/D indica histórico incompleto ou ausência de base para comparação.</div>`;
       return `<div class="metrics-7d" tabindex="0" aria-label="Comparação de desempenho dos últimos 7 dias" data-metrics-tip="${{encodeURIComponent(offlineNote + tip)}}"><span>Vendas 7d${{offlineNote ? ' (XLSX)' : ''}}: <b>${{sales === null ? 'N/D' : formatted(sales)}}</b>${{trend(sales, priorSales)}}</span>
