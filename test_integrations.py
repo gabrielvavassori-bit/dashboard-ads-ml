@@ -3234,6 +3234,74 @@ class HTTPRouteTests(unittest.TestCase):
             self.assertEqual(sum(row["investment"] for row in payload["series"]["MLB1"]), 30)
             self.assertFalse(any(path.endswith(("/sales-daily", "/ads-daily")) for path, _ in agent.seen))
 
+    def test_comparison_transport_failure_is_unavailable_not_a_broken_certificate(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("comparison-transport@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        with certified_agent() as agent:
+            for role in ("selection", "primary", "comparison"):
+                with self.subTest(role=role):
+                    original = app.urlopen
+                    target = ("/internal/dash-ads/certified-comparison" if role == "selection" else
+                              f"/internal/dash-ads/certified-comparison/{'1' * 24}/{role}")
+                    def request(req, *args, **kwargs):
+                        if urlparse(req.full_url).path == target:
+                            raise TimeoutError("timed out")
+                        return original(req, *args, **kwargs)
+                    agent.seen.clear()
+                    with patch.object(app, "urlopen", side_effect=request):
+                        with self.assertRaises(HTTPError) as unavailable:
+                            urlopen(Request(f"{self.base_url}/online?confirmed=1&period=30d", headers={"Cookie": cookie}), timeout=10)
+                        self.assertEqual(unavailable.exception.code, 503)
+                        body = unavailable.exception.read().decode()
+                        unavailable.exception.close()
+                    self.assertIn("Tempo limite", body)
+                    self.assertNotIn("const DATA =", body)
+                    self.assertNotIn("não comprovou", body)
+                    self.assertFalse(any(path.endswith('/operational-cache') for path, _ in agent.seen))
+
+    def test_comparison_readiness_reports_transport_failure_without_certifying_or_polling_again(self):
+        from comparison_http_fixture import certified_agent
+        user_id, cookie = self._login_cookie("comparison-readiness-transport@example.com")
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        with certified_agent():
+            with patch.object(app, "urlopen", side_effect=TimeoutError("timed out")) as request:
+                with self.assertRaises(HTTPError) as unavailable:
+                    urlopen(Request(f"{self.base_url}/online/comparison-readiness?period=30d", headers={"Cookie": cookie}), timeout=10)
+                self.assertEqual(unavailable.exception.code, 503)
+                payload = json.loads(unavailable.exception.read())
+                unavailable.exception.close()
+            self.assertEqual(request.call_count, 1)
+            self.assertEqual(payload["error"], "comparison_transport_unavailable")
+            self.assertIsNone(payload["served"])
+            self.assertFalse(payload["served_certified"])
+
+    def test_consolidated_transport_failure_never_becomes_partial_or_invalid_certificate(self):
+        from comparison_http_fixture import certified_agent, add_certified_account
+        user_id, cookie = self._login_cookie("common-transport@example.com")
+        db.set_user_ml_slot_limit(user_id, 2)
+        db.upsert_user_ml_link(user_id, client_id="cliente-continuity", advertiser_id="123", slot_number=1)
+        db.upsert_user_ml_link(user_id, client_id="cliente-second", advertiser_id="123", slot_number=2)
+        with certified_agent() as agent:
+            add_certified_account(agent, "cliente-second", "2" * 24)
+            for role in ("selection", "primary", "comparison"):
+                with self.subTest(role=role):
+                    original = app.urlopen
+                    target = ("/internal/dash-ads/certified-comparison" if role == "selection" else
+                              f"/internal/dash-ads/certified-comparison/{'2' * 24}/{role}")
+                    def request(req, *args, **kwargs):
+                        if urlparse(req.full_url).path == target:
+                            raise TimeoutError("timed out")
+                        return original(req, *args, **kwargs)
+                    with patch.object(app, "urlopen", side_effect=request):
+                        with self.assertRaises(HTTPError) as unavailable:
+                            urlopen(Request(f"{self.base_url}/online/consolidado", headers={"Cookie": cookie}), timeout=10)
+                        self.assertEqual(unavailable.exception.code, 503)
+                        body = unavailable.exception.read().decode()
+                        unavailable.exception.close()
+                    self.assertIn("Tempo limite", body)
+                    self.assertNotIn('id="consolidated-daily"', body)
+
     def test_online_rejects_a_comparison_half_from_another_publication(self):
         from comparison_http_fixture import certified_agent
         user_id, cookie = self._login_cookie("sealed-wrong-publication@example.com")
@@ -3714,7 +3782,10 @@ class HTTPRouteTests(unittest.TestCase):
                      "tacosBaseRevenue": 100},
             "accountDailySeries": [], "items": [],
         }
-        with patch.object(app, "_build_online_dashboard_data", return_value=(mock_data, "")) as build:
+        # This account-scope test supplies legacy data locally. Do not let its
+        # unrelated comparison/official-metric reads contact a real upstream.
+        with patch.object(app, "_fetch_dash_ads_json", return_value={"ok": False}), \
+                patch.object(app, "_build_online_dashboard_data", return_value=(mock_data, "")) as build:
             request = Request(f"{self.base_url}/online/consolidado?account_id={first_id}&account_id={second_id}",
                               headers={"Cookie": cookie})
             with urlopen(request, timeout=5) as response:
@@ -3776,7 +3847,8 @@ class HTTPRouteTests(unittest.TestCase):
                            "units": 1, "orders": 1}],
             }, "")
 
-        with patch.object(app, "_build_online_dashboard_data", side_effect=complete_dashboard) as build:
+        with patch.object(app, "_fetch_dash_ads_json", return_value={"ok": False}), \
+                patch.object(app, "_build_online_dashboard_data", side_effect=complete_dashboard) as build:
             request = Request(f"{self.base_url}/online/consolidado?account_id={first_id}&account_id={second_id}&view=sku",
                               headers={"Cookie": cookie})
             with urlopen(request, timeout=5) as response:
