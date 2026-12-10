@@ -86,6 +86,10 @@ jobs:
           RODAR_SCHEDULER: "0"
         run: >-
           python -m unittest -v
+          test_signup_contact
+          test_integrations.HTTPRouteTests.test_self_signup_optional_contacts_and_brazil_country_code
+          test_integrations.HTTPRouteTests.test_self_signup_contact_errors_identify_only_the_invalid_field
+          test_integrations.HTTPRouteTests.test_self_signup_requires_email_proof_then_opens_offline_only
           test_integrations.OfflineAccessMigrationTests
           test_integrations.HTTPRouteTests.test_expired_eduzz_customer_can_log_in_offline_but_not_open_online
           test_integrations.HTTPRouteTests.test_canceled_eduzz_customer_keeps_existing_session_and_offline_login

@@ -1867,6 +1867,47 @@ class HTTPRouteTests(unittest.TestCase):
             workbook.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{ns}"><sheetData>{"".join(cells)}</sheetData></worksheet>')
         return stream.getvalue()
 
+    def test_self_signup_optional_contacts_and_brazil_country_code(self):
+        cases = [({}, None), ({"phone": "", "cnpj": ""}, None),
+                 ({"phone": "+55 (12) 99999-1234"}, "12999991234"),
+                 ({"phone": "5512999991234"}, "12999991234"),
+                 ({"phone": "0055 12 3333-4444"}, "1233334444"),
+                 ({"phone": "(55) 99999-1234"}, "55999991234")]
+        with patch.object(app, "_send_self_signup_email", return_value=True) as send:
+            for index, (contacts, expected) in enumerate(cases):
+                with self.subTest(contacts=contacts):
+                    email = f"optional-{index}@example.com"
+                    request = Request(f"{self.base_url}/cadastro", data=urlencode({
+                        "name": "Teste", "email": email, **contacts}).encode())
+                    with urlopen(request, timeout=5) as response:
+                        self.assertEqual(response.status, 200)
+                    conn = db.get_conn()
+                    try:
+                        row = conn.execute("SELECT phone,cnpj FROM self_signup_tokens WHERE email=?", (email,)).fetchone()
+                        self.assertEqual(tuple(row), (expected, None))
+                    finally:
+                        conn.close()
+                    self.assertIsNone(db.get_user_by_email(email))
+            self.assertEqual(send.call_count, len(cases))
+
+    def test_self_signup_contact_errors_identify_only_the_invalid_field(self):
+        for contacts, expected, excluded in [
+                ({"phone": "+55 12 123"}, "Telefone invalido", "CNPJ invalido"),
+                ({"phone": "+1 212 555-1234"}, "Telefone invalido", "CNPJ invalido"),
+                ({"phone": "129999912345"}, "Telefone invalido", "CNPJ invalido"),
+                ({"cnpj": "123"}, "CNPJ invalido", "Telefone invalido")]:
+            with self.subTest(contacts=contacts), patch.object(app, "_send_self_signup_email") as send:
+                req = Request(f"{self.base_url}/cadastro", data=urlencode({
+                    "name": "Teste", "email": "invalid-contact@example.com", **contacts}).encode())
+                with self.assertRaises(HTTPError) as denied:
+                    urlopen(req, timeout=5)
+                self.assertEqual(denied.exception.code, 400)
+                body = denied.exception.read().decode()
+                denied.exception.close()
+                self.assertIn(expected, body)
+                self.assertNotIn(excluded, body)
+                send.assert_not_called()
+
     def test_self_signup_requires_email_proof_then_opens_offline_only(self):
         email = "new-offline-user@example.com"
         with urlopen(f"{self.base_url}/cadastro", timeout=5) as response:

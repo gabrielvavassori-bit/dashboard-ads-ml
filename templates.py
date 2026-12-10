@@ -2,6 +2,7 @@
 Templates HTML (apenas strings). Mantemos o mesmo visual usado no app original.
 """
 import html as _html
+from signup_contact import PHONE_INPUT_JS
 
 BRAND = "Un Clic Marketplace"
 APP_NAME = "Dashboard ADS Mercado Livre"
@@ -117,11 +118,14 @@ def render_self_signup(error: str = "", name: str = "", email: str = "", info: s
     <form method="post" action="/cadastro">
       <label>Nome</label><input type="text" name="name" required maxlength="100" value="{_html.escape(name, quote=True)}" autocomplete="name">
       <label>Email</label><input type="email" name="email" required maxlength="254" value="{_html.escape(email, quote=True)}" autocomplete="email">
-      <label>Telefone (opcional)</label><input type="tel" name="phone" maxlength="20" value="{_html.escape(phone, quote=True)}" autocomplete="tel" inputmode="tel">
-      <label>CNPJ (opcional)</label><input type="text" name="cnpj" maxlength="18" value="{_html.escape(cnpj, quote=True)}" autocapitalize="characters">
+      <label for="signup-phone">Telefone (opcional)</label><input id="signup-phone" type="tel" name="phone" maxlength="32" value="{_html.escape(phone, quote=True)}" autocomplete="tel-national" inputmode="numeric" placeholder="(12) 99999-9999" aria-describedby="signup-phone-hint">
+      <p class="hint" id="signup-phone-hint">Digite o DDD e o numero, sem +55. Se colar um telefone brasileiro com +55, ajustamos automaticamente. Pode deixar vazio.</p>
+      <label for="signup-cnpj">CNPJ (opcional)</label><input id="signup-cnpj" type="text" name="cnpj" maxlength="18" value="{_html.escape(cnpj, quote=True)}" autocapitalize="characters" aria-describedby="signup-cnpj-hint">
+      <p class="hint" id="signup-cnpj-hint">Nao tem CNPJ? Deixe vazio. Ele nao e necessario para criar sua conta.</p>
       <p class="hint">Telefone e CNPJ sao opcionais. Use o mesmo e-mail caso assine pela Eduzz depois.</p>
       <button type="submit">Enviar link de confirmacao</button>
     </form>
+    <script>{PHONE_INPUT_JS}</script>
     <p class="hint" style="margin-top:18px"><a href="/login">Ja tenho conta</a></p>
     """
     return _layout("Criar conta gratuita", body)
