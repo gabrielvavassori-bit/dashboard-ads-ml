@@ -404,7 +404,8 @@ def _fetch_dash_ads_json(path: str, params: dict | None = None) -> dict:
         max_response_bytes = _dash_ads_max_response_bytes(path)
         # A leitura operacional certifica o período antes de responder; contas
         # grandes podem levar mais de 18 s mesmo com cache íntegro.
-        timeout = 45 if path == "/internal/dash-ads/operational-cache" else 18
+        timeout = 45 if (path == "/internal/dash-ads/operational-cache"
+                         or path.startswith("/internal/dash-ads/certified-comparison")) else 18
         with urlopen(req, timeout=timeout) as response:
             # +1 byte: distingue resposta que coube exatamente de resposta cortada.
             raw = response.read(max_response_bytes + 1)

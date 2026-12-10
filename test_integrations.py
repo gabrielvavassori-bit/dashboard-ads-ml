@@ -65,6 +65,24 @@ def setUpModule():
 
 
 class DashAdsBridgeResponseTests(unittest.TestCase):
+    def test_certified_comparison_uses_the_existing_long_financial_read_timeout(self):
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def read(self, _limit):
+                return b'{"ok": true}'
+
+        with patch.object(app, "urlopen", return_value=Response()) as upstream:
+            result = app._fetch_dash_ads_json("/internal/dash-ads/certified-comparison/abc/primary")
+        self.assertTrue(result["ok"])
+        self.assertEqual(upstream.call_args.kwargs["timeout"], 45)
+
     def test_decodes_plain_and_gzip_json_without_exposing_raw_response(self):
         raw = b'{"ok": true, "message": "safe"}'
         plain, plain_error = app._decode_dash_ads_response(raw, content_type="application/json")
