@@ -7,6 +7,8 @@ import json
 import os
 import pathlib
 import re
+import select
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -49,6 +51,17 @@ from gerar_dashboard_ads_ml import detect_ads_period
 # import, preservando a verificação de assinatura e o segredo interno reais.
 webhook = importlib.reload(webhook)
 app = importlib.reload(app)
+
+
+def setUpModule():
+    # Discovery can import db before DATA_DIR above is set. Bind the actual
+    # database path during this module's execution, not only its environment,
+    # so repeated suites cannot reuse a checkout's persistent local database.
+    isolated_db = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(isolated_db.cleanup)
+    database_path = patch.object(db, "DB_PATH", pathlib.Path(isolated_db.name) / "app.db")
+    database_path.start()
+    unittest.addModuleCleanup(database_path.stop)
 
 
 class DashAdsBridgeResponseTests(unittest.TestCase):
@@ -943,6 +956,808 @@ class UsageCounterTests(unittest.TestCase):
 
 
 class HTTPRouteTests(unittest.TestCase):
+    def _post_json(self, path, body, headers):
+        request = Request(self.base_url + path, method="POST", data=json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json", **headers})
+        with urlopen(request, timeout=15) as response:
+            return json.load(response)
+
+    def test_catalog_quote_drains_bounded_rejected_uploads_before_closing_the_connection(self):
+        port = urlparse(self.base_url).port
+        for size, secret, status in ((5000, "wrong-secret", 401), (128_001, "local-worker-secret", 400)):
+            with self.subTest(status=status):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+                    headers = (f"POST /internal/catalog-full/quote HTTP/1.0\r\nHost: localhost\r\n"
+                               f"Content-Length: {size}\r\nContent-Type: application/json\r\n"
+                               f"X-COMPETITIVE-WORKER-SECRET: {secret}\r\n\r\n").encode()
+                    connection.sendall(headers + b" ")
+                    readable, _, _ = select.select([connection], [], [], .05)
+                    self.assertFalse(readable, "server rejected while the bounded upload was still being sent")
+                    connection.sendall(b" " * (size - 1))
+                    with connection.makefile("rb") as response:
+                        self.assertIn(f" {status} ".encode(), response.readline())
+
+    @staticmethod
+    def _catalog_receipt_signature(receipt):
+        key = hmac.new(b"local-worker-secret", b"catalog-full-financial-receipt-v1", hashlib.sha256).digest()
+        return hmac.new(key, json.dumps(receipt, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=True, allow_nan=False).encode(), hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _catalog_signed_receipt(client_id, *, expires_in=300, observed_before=0):
+        issued = int(datetime.now(timezone.utc).timestamp()) - observed_before
+        receipt = {"schema_version": "catalog-full-receipt/v1", "client_id": client_id,
+                   "seller_id": "42", "currency_id": "BRL", "item_id": "MLB100",
+                   "sku": "SYNTHETIC-FULL", "observed_at": issued,
+                   "expires_at": issued + expires_in, "source": "mercado_livre_live_quote",
+                   "receipt_quote": {"available": True, "price": 80,
+                                     "receipt_before_cost_tax": 64, "sale_fee": 8,
+                                     "shipping_cost": 8, "rebate": 0}}
+        return {"client_id": client_id, "seller_id": "42", "receipt": receipt,
+                "receipt_signature": HTTPRouteTests._catalog_receipt_signature(receipt)}
+
+    @staticmethod
+    def _catalog_signed_pair(client):
+        first = HTTPRouteTests._catalog_signed_receipt(client)
+        second = HTTPRouteTests._catalog_signed_receipt(client)
+        second["receipt"].update(item_id="MLB200", sku="SYNTHETIC-OUTSIDE")
+        second["receipt"]["receipt_quote"].update(price=110, receipt_before_cost_tax=94)
+        second["receipt_signature"] = HTTPRouteTests._catalog_receipt_signature(second["receipt"])
+        return {"client_id": client, "seller_id": "42", "offer_receipts": [first, second]}
+
+    def test_catalog_quote_evaluates_two_distinct_offers_against_one_saved_profile(self):
+        client = "catalog-pair-margin"
+        owner, _ = self._login_cookie("catalog-pair-margin@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        payload = self._catalog_signed_pair(client)
+        # Independent scenarios: first margin 19.20 / 80 = 24%; second
+        # margin 47.40 / 110 > 43.09%. A pair must not hide the lower margin.
+        for minimum, pair_eligible in ((24, True), (24.01, False)):
+            fiscal = {"taxRegime": "simple", "simpleTaxRate": 6,
+                      "minimumMarginPercent": minimum, "icmsStDecision": "included_in_cost",
+                      "evidenceStatus": "user_informed"}
+            db.upsert_intelligence_finance_cache(owner, client, {
+                "costBySku": {"SYNTHETIC-FULL": 40, "SYNTHETIC-OUTSIDE": 40},
+                "fiscalBySku": {"SYNTHETIC-FULL": fiscal, "SYNTHETIC-OUTSIDE": fiscal},
+            }, [])
+            result = self._post_json("/internal/catalog-full/quote", payload,
+                                     {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+            with self.subTest(minimum=minimum):
+                check = result["model_check"]
+                self.assertTrue(check["evaluated"], result)
+                self.assertEqual(check["margin_eligible"], pair_eligible)
+                self.assertEqual([offer["item_id"] for offer in check["offers"]], ["MLB100", "MLB200"])
+                self.assertEqual([offer["margin_eligible"] for offer in check["offers"]], [pair_eligible, True])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_rejects_an_unbound_or_incomplete_pair_before_model_access(self):
+        client = "catalog-pair-binding"
+        owner, _ = self._login_cookie(client + "@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {"costBySku": {"SYNTHETIC-FULL": 40}}, [])
+        pair = self._catalog_signed_pair(client)
+        first, second = pair["offer_receipts"]
+        for label in ("none", "empty", "one", "three", "duplicate", "foreign", "tampered", "expired", "mixed"):
+            with self.subTest(case=label):
+                payload = json.loads(json.dumps(pair))
+                if label in ("none", "empty", "one", "three", "duplicate"):
+                    payload["offer_receipts"] = {"none": None, "empty": [], "one": [first],
+                        "three": [first, second, first], "duplicate": [first, first]}[label]
+                elif label == "mixed":
+                    payload.update(first)
+                else:
+                    envelope = payload["offer_receipts"][1]
+                    if label == "foreign":
+                        envelope["client_id"] = "other-account"
+                        envelope["receipt"]["client_id"] = "other-account"
+                    elif label == "tampered":
+                        envelope["receipt"]["receipt_quote"]["shipping_cost"] = 0
+                    else:
+                        envelope["receipt"]["observed_at"] -= 1000
+                        envelope["receipt"]["expires_at"] -= 1000
+                    if label != "tampered":
+                        envelope["receipt_signature"] = self._catalog_receipt_signature(envelope["receipt"])
+                with patch("catalog_full_finance.subprocess.run", side_effect=AssertionError("unbound pair reached model")):
+                    result = self._post_json("/internal/catalog-full/quote", payload,
+                        {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                self.assertFalse(result["model_check"]["evaluated"], result)
+                self.assertNotIn("offers", result["model_check"])
+                self.assertNotIn("margin_eligible", result["model_check"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_rechecks_the_first_offer_after_the_second_model_finishes(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        client = "catalog-pair-profile-race"
+        owner, cookie = self._login_cookie(client + "@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+        self._post_json("/api/finance-profile", {"skuChanges": [
+            {"sku": sku, "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}
+            for sku in ("SYNTHETIC-FULL", "SYNTHETIC-OUTSIDE")]}, {"Cookie": cookie})
+        second_started, release = threading.Event(), threading.Event()
+        real_run, invocations = subprocess.run, []
+
+        def external_model(*args, **kwargs):
+            invocations.append(True)
+            if len(invocations) == 2:
+                second_started.set()
+                if not release.wait(5):
+                    raise TimeoutError("synthetic second model not released")
+            return real_run(*args, **kwargs)
+
+        with patch("catalog_full_finance.subprocess.run", side_effect=external_model):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(self._post_json, "/internal/catalog-full/quote", self._catalog_signed_pair(client),
+                                     {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                try:
+                    self.assertTrue(second_started.wait(5), "pair did not reach the second external model")
+                    self._post_json("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                        "cost": 41, "expectedCost": 40, "fiscal": fiscal, "expectedFiscal": fiscal}]},
+                        {"Cookie": cookie})
+                finally:
+                    release.set()
+                result = future.result(timeout=10)
+        self.assertFalse(result["model_check"]["evaluated"], result)
+        self.assertIn("financial_inputs_changed_during_evaluation", result["data_gaps"])
+        self.assertNotIn("offers", result["model_check"])
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["financial_quotes_verified"])
+
+    def test_catalog_quote_rechecks_the_first_deadline_after_the_second_model_finishes(self):
+        client = "catalog-pair-expiry-race"
+        owner, _ = self._login_cookie(client + "@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+        db.upsert_intelligence_finance_cache(owner, client, {
+            "costBySku": {"SYNTHETIC-FULL": 40, "SYNTHETIC-OUTSIDE": 40},
+            "fiscalBySku": {"SYNTHETIC-FULL": fiscal, "SYNTHETIC-OUTSIDE": fiscal}}, [])
+        pair = self._catalog_signed_pair(client)
+        first = pair["offer_receipts"][0]
+        first["receipt"]["expires_at"] = first["receipt"]["observed_at"] + 30
+        first["receipt_signature"] = self._catalog_receipt_signature(first["receipt"])
+        for offset, evaluated in ((-.001, True), (0, False), (1, False)):
+            with self.subTest(expiry_offset=offset):
+                clock, invocations = [first["receipt"]["observed_at"] + 1], []
+
+                def external_model(*args, **kwargs):
+                    invocations.append(True)
+                    if len(invocations) == 2:
+                        clock[0] = first["receipt"]["expires_at"] + offset
+                    return subprocess.CompletedProcess(args[0], 0,
+                        stdout='{"available":true,"margin":99}', stderr="")
+
+                with patch("catalog_full_finance.time.time", side_effect=lambda: clock[0]), \
+                        patch("catalog_full_finance.subprocess.run", side_effect=external_model):
+                    result = self._post_json("/internal/catalog-full/quote", pair,
+                        {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                self.assertIs(result["model_check"]["evaluated"], evaluated, result)
+                if not evaluated:
+                    self.assertIn("official_receipt_expired_or_invalid", result["data_gaps"])
+                    self.assertNotIn("offers", result["model_check"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_checks_saved_margin_with_the_existing_model_without_releasing_prices(self):
+        client = "catalog-quote-model"
+        owner, _ = self._login_cookie("catalog-quote-model@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        # Independently worked fixture: 80 - 8 - 8 - 40 - 4.80 = 19.20,
+        # i.e. exactly 24% margin. No API or client data participates.
+        for minimum, eligible in ((24, True), (24.01, False)):
+            db.upsert_intelligence_finance_cache(owner, client, {
+                "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
+                    "taxRegime": "simple", "simpleTaxRate": 6,
+                    "minimumMarginPercent": minimum, "icmsStDecision": "included_in_cost",
+                    "evidenceStatus": "user_informed",
+                }},
+            }, [])
+            request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                              data=json.dumps(self._catalog_signed_receipt(client)).encode(), headers={
+                                  "Content-Type": "application/json",
+                                  "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                              })
+            with urlopen(request, timeout=15) as response:
+                result = json.load(response)
+            with self.subTest(minimum=minimum):
+                check = result.get("model_check", {})
+                self.assertTrue(check.get("evaluated"))
+                self.assertEqual(check["margin_eligible"], eligible)
+                self.assertRegex(check["model_revision"], r"^[a-f0-9]{64}$")
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_uses_the_purchase_tax_decision_saved_by_the_existing_http_profile(self):
+        client = "catalog-quote-canonical-tax"
+        owner, cookie = self._login_cookie("catalog-quote-canonical-tax@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+
+        def save(change):
+            request = Request(self.base_url + "/api/finance-profile", method="POST",
+                              data=json.dumps({"skuChanges": [change]}).encode(),
+                              headers={"Content-Type": "application/json", "Cookie": cookie})
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+
+        def evaluate():
+            request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                              data=json.dumps(self._catalog_signed_receipt(client)).encode(),
+                              headers={"Content-Type": "application/json",
+                                       "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+
+        saved = save({"sku": "SYNTHETIC-FULL", "cost": 40, "expectedCost": None,
+                      "fiscal": fiscal, "expectedFiscal": None})
+        self.assertTrue(saved["ok"])
+        stored = saved["profile"]["fiscalBySku"]["SYNTHETIC-FULL"]
+        self.assertEqual(stored["icmsStDecision"], "included_in_cost")
+        self.assertNotIn("purchaseTaxTreatment", stored)
+        result = evaluate()
+        self.assertTrue(result["model_check"]["evaluated"], result)
+        self.assertTrue(result["model_check"]["margin_eligible"])
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["executed"])
+
+        # A draft-only alias cannot override an unknown canonical decision.
+        save({"sku": "SYNTHETIC-FULL", "expectedFiscal": stored,
+              "fiscalPatch": {"icmsStDecision": "unknown", "purchaseTaxTreatment": "included_in_cost"}})
+        blocked = evaluate()
+        self.assertFalse(blocked["model_check"]["evaluated"])
+        self.assertIn("purchase_tax_treatment_missing", blocked["data_gaps"])
+
+    def test_catalog_quote_revalidates_only_its_saved_sku_after_concurrent_profile_edits(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+        edits = [
+            ("cost", {"sku": "SYNTHETIC-FULL", "cost": 41, "expectedCost": 40,
+                      "fiscal": fiscal, "expectedFiscal": fiscal}, False),
+            ("tax", {"sku": "SYNTHETIC-FULL", "fiscalPatch": {"simpleTaxRate": 7},
+                     "expectedFiscal": fiscal}, False),
+            ("other", {"sku": "OTHER-SYNTHETIC", "cost": 99, "expectedCost": None,
+                       "fiscal": fiscal, "expectedFiscal": None}, True),
+        ]
+        for label, edit, evaluated in edits:
+            with self.subTest(edit=label):
+                client = "catalog-quote-profile-race-" + label
+                owner, cookie = self._login_cookie(client + "@example.com")
+                db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+                self._post_json("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                                "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
+                                {"Cookie": cookie})
+                started, release = threading.Event(), threading.Event()
+
+                def bounded_external_model(*args, **kwargs):
+                    started.set()
+                    if not release.wait(5):
+                        raise TimeoutError("Synthetic model not released")
+                    return subprocess.CompletedProcess(args[0], 0,
+                            stdout='{"available":true,"margin":99}', stderr="")
+
+                with patch("catalog_full_finance.subprocess.run", side_effect=bounded_external_model):
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(self._post_json, "/internal/catalog-full/quote",
+                                             self._catalog_signed_receipt(client),
+                                             {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                        try:
+                            self.assertTrue(started.wait(5), "Quote did not reach the external model")
+                            self._post_json("/api/finance-profile", {"skuChanges": [edit]}, {"Cookie": cookie})
+                        finally:
+                            release.set()
+                        result = future.result(timeout=10)
+                self.assertIs(result["model_check"]["evaluated"], evaluated, result)
+                if evaluated:
+                    self.assertRegex(result["model_check"]["financial_input_revision"], r"^[a-f0-9]{64}$")
+                    self.assertNotIn("financial_inputs_changed_during_evaluation", result["data_gaps"])
+                else:
+                    self.assertIn("financial_inputs_changed_during_evaluation", result["data_gaps"])
+                    self.assertNotIn("margin_eligible", result["model_check"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_uses_saved_real_inputs_without_crediting_net_product_cost_twice(self):
+        client = "catalog-quote-real-net"
+        owner, cookie = self._login_cookie("catalog-quote-real-net@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "real", "minimumMarginPercent": 10.785,
+                  "costBasis": "net", "icmsStDecision": "included_in_cost",
+                  "evidenceStatus": "document_confirmed", "originState": "SP",
+                  "destinationState": "SP", "saleType": "b2c", "difalStatus": "disabled",
+                  "difalEnabled": False, "freightCreditEnabled": False,
+                  "ipiInputRate": 0, "icmsInputRate": 0, "pisCofinsInputRate": 9.25,
+                  "ipiOutputRate": 0, "icmsOutputRate": 12, "pisCofinsOutputRate": 9.25}
+
+        post = self._post_json
+
+        saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                     "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
+                     {"Cookie": cookie})
+        # Synthetic, independently worked scenario: receipt64; output ICMS9.60;
+        # PIS/COFINS6.512 less commission credit0.74. Profit8.628 =10.785%.
+        # Net product cost40 cannot generate another product credit3.70.
+        for minimum, eligible in ((10.785, True), (10.786, False)):
+            if minimum != 10.785:
+                saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                             "expectedFiscal": saved["profile"]["fiscalBySku"]["SYNTHETIC-FULL"],
+                             "fiscalPatch": {"minimumMarginPercent": minimum}}]}, {"Cookie": cookie})
+            result = post("/internal/catalog-full/quote", self._catalog_signed_receipt(client),
+                          {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+            with self.subTest(minimum=minimum):
+                self.assertTrue(result["model_check"]["evaluated"], result)
+                self.assertEqual(result["model_check"]["margin_eligible"], eligible)
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_uses_explicit_presumed_rate_without_reusing_simple_or_real_defaults(self):
+        client = "catalog-quote-presumed"
+        owner, cookie = self._login_cookie("catalog-quote-presumed@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "presumed", "minimumMarginPercent": 25,
+                  "costBasis": "gross", "icmsStDecision": "out_of_scope",
+                  "evidenceStatus": "user_informed", "originState": "SP",
+                  "destinationState": "SP", "saleType": "b2c", "difalStatus": "disabled",
+                  "difalEnabled": False, "freightCreditEnabled": False,
+                  "ipiInputRate": 0, "icmsInputRate": 0, "pisCofinsInputRate": 0,
+                  "ipiOutputRate": 0, "icmsOutputRate": 0, "pisCofinsOutputRate": 0,
+                  "presumedTaxRate": 5, "simpleTaxRate": 90}
+
+        post = self._post_json
+
+        saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                     "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
+                     {"Cookie": cookie})
+        # Explicit synthetic rate5%; 64 - 40 - 4 =20, i.e.25%.
+        for minimum, eligible in ((25, True), (25.01, False)):
+            if minimum != 25:
+                saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                             "expectedFiscal": saved["profile"]["fiscalBySku"]["SYNTHETIC-FULL"],
+                             "fiscalPatch": {"minimumMarginPercent": minimum}}]}, {"Cookie": cookie})
+            result = post("/internal/catalog-full/quote", self._catalog_signed_receipt(client),
+                          {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+            with self.subTest(minimum=minimum):
+                self.assertTrue(result["model_check"]["evaluated"], result)
+                self.assertEqual(result["model_check"]["margin_eligible"], eligible)
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_detailed_profiles_keep_unknown_rates_and_credit_decisions_blocked(self):
+        client = "catalog-quote-fiscal-gaps"
+        owner, cookie = self._login_cookie("catalog-quote-fiscal-gaps@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        base = {"taxRegime": "real", "minimumMarginPercent": 10.785,
+                "costBasis": "net", "icmsStDecision": "included_in_cost",
+                "evidenceStatus": "document_confirmed", "originState": "SP",
+                "destinationState": "SP", "saleType": "b2c", "difalStatus": "disabled",
+                "difalEnabled": False, "freightCreditEnabled": False,
+                "ipiInputRate": 0, "icmsInputRate": 0, "pisCofinsInputRate": 9.25,
+                "ipiOutputRate": 0, "icmsOutputRate": 12, "pisCofinsOutputRate": 9.25}
+
+        post = self._post_json
+
+        saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                     "cost": 40, "expectedCost": None, "fiscal": base, "expectedFiscal": None}]},
+                     {"Cookie": cookie})
+        cases = [({"taxRegime": "mei"}, "financial_regime_not_yet_supported"),
+                 ({"costBasis": None}, "cost_basis_missing_or_invalid"),
+                 ({"costBasis": {"value": "net"}}, "cost_basis_missing_or_invalid"),
+                 ({"originState": ["SP"]}, "fiscal_states_missing_or_invalid"),
+                 ({"destinationState": "XX"}, "fiscal_states_missing_or_invalid"),
+                 ({"saleType": None}, "sale_type_missing_or_invalid"),
+                 ({"difalStatus": "unknown", "difalEnabled": None}, "difal_decision_missing_or_conflicting"),
+                 ({"difalStatus": "enabled"}, "difal_decision_missing_or_conflicting"),
+                 ({"difalStatus": "enabled", "difalEnabled": True}, "destination_icms_missing_or_invalid"),
+                 ({"difalStatus": "enabled", "difalEnabled": True, "destinationIcmsRate": 100},
+                  "destination_icms_missing_or_invalid"),
+                 ({"freightCreditEnabled": None}, "freight_credit_decision_missing"),
+                 ({"freightCreditEnabled": True}, "freight_credit_rate_missing_or_invalid"),
+                 ({"evidenceStatus": "user_informed"}, "purchase_credit_documentation_missing"),
+                 ({"taxRegime": "presumed"}, "presumed_tax_rate_missing_or_invalid"),
+                 ({"taxRegime": "presumed", "presumedTaxRate": 5, "freightCreditEnabled": True},
+                  "freight_credit_regime_incompatible")]
+        for field in ("ipiInputRate", "icmsInputRate", "pisCofinsInputRate",
+                      "ipiOutputRate", "icmsOutputRate", "pisCofinsOutputRate"):
+            cases.extend(({field: value}, "detailed_fiscal_rate_missing_or_invalid")
+                         for value in (None, True, "9.25", -1, 101, 10 ** 400))
+        for changes, gap in cases:
+            with self.subTest(changes=changes):
+                saved = post("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                             "expectedFiscal": saved["profile"]["fiscalBySku"]["SYNTHETIC-FULL"],
+                             "fiscal": {**base, **changes}}]}, {"Cookie": cookie})
+                result = post("/internal/catalog-full/quote", self._catalog_signed_receipt(client),
+                              {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                self.assertFalse(result["model_check"]["evaluated"])
+                self.assertIn(gap, result["data_gaps"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_keeps_saved_freight_credits_and_difal_in_the_existing_model(self):
+        client = "catalog-quote-real-difal"
+        owner, cookie = self._login_cookie("catalog-quote-real-difal@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        base = {"taxRegime": "real", "costBasis": "gross", "icmsStDecision": "included_in_cost",
+                "evidenceStatus": "document_confirmed", "originState": "SP", "saleType": "b2c",
+                "difalStatus": "enabled", "difalEnabled": True, "destinationIcmsRate": 18,
+                "freightCreditEnabled": True, "freightIcmsCreditRate": 12,
+                "ipiInputRate": 5, "icmsInputRate": 12, "pisCofinsInputRate": 9.25,
+                "ipiOutputRate": 0, "icmsOutputRate": 12, "pisCofinsOutputRate": 9.25}
+        saved_fiscal = None
+        # Worked synthetic scenarios, not legal tax determinations. Gross cost40:
+        # net ICMS3.84 + net PIS1.332 = tax5.172. Profit before DIFAL18.828.
+        # RJ single-base DIFAL4.80 => margin17.535%; GO existing double-base
+        # scenario DIFAL5.853658536585... => margin16.217926829268...%.
+        for state, threshold in (("RJ", 17.535), ("GO", 16.217926)):
+            for minimum, eligible in ((threshold, True), (threshold + .000001, False)):
+                with self.subTest(destination=state, minimum=minimum):
+                    fiscal = {**base, "destinationState": state, "minimumMarginPercent": minimum}
+                    body = {"skuChanges": [{"sku": "SYNTHETIC-FULL", "cost": 40,
+                            "expectedCost": None if saved_fiscal is None else 40,
+                            "fiscal": fiscal, "expectedFiscal": saved_fiscal}]}
+                    request = Request(self.base_url + "/api/finance-profile", method="POST",
+                                      data=json.dumps(body).encode(),
+                                      headers={"Content-Type": "application/json", "Cookie": cookie})
+                    with urlopen(request, timeout=15) as response:
+                        saved_fiscal = json.load(response)["profile"]["fiscalBySku"]["SYNTHETIC-FULL"]
+                    request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                                      data=json.dumps(self._catalog_signed_receipt(client)).encode(),
+                                      headers={"Content-Type": "application/json",
+                                               "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                    with urlopen(request, timeout=15) as response:
+                        result = json.load(response)
+                    self.assertTrue(result["model_check"]["evaluated"], result)
+                    self.assertEqual(result["model_check"]["margin_eligible"], eligible)
+                    self.assertEqual(result["price_quotes"], [])
+                    self.assertFalse(result["financial_quotes_verified"])
+                    self.assertFalse(result["executed"])
+
+    def test_finance_profile_rejects_overflowing_costs_without_saving_or_server_errors(self):
+        client = "catalog-profile-cost-bounds"
+        owner, cookie = self._login_cookie("catalog-profile-cost-bounds@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        for field in ("cost", "expectedCost"):
+            with self.subTest(field=field):
+                change = {"sku": "SYNTHETIC-FULL", "cost": 40, "expectedCost": None,
+                          "fiscal": {}, "expectedFiscal": None, field: 10 ** 400}
+                request = Request(self.base_url + "/api/finance-profile", method="POST",
+                                  data=json.dumps({"skuChanges": [change]}).encode(),
+                                  headers={"Content-Type": "application/json", "Cookie": cookie})
+                with self.assertRaises(HTTPError) as raised:
+                    urlopen(request, timeout=15)
+                self.assertEqual(raised.exception.code, 400)
+                self.assertFalse(json.load(raised.exception)["ok"])
+        with urlopen(Request(self.base_url + "/api/finance-profile", headers={"Cookie": cookie}), timeout=15) as response:
+            stored = json.load(response)
+        self.assertNotIn("SYNTHETIC-FULL", (stored.get("profile") or {}).get("costBySku", {}))
+
+    def test_catalog_quote_preserves_the_signed_payload_across_numeric_json_roundtrips(self):
+        client = "catalog-quote-wire-numbers"
+        owner, _ = self._login_cookie("catalog-quote-wire-numbers@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {
+            "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
+                "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
+            }},
+        }, [])
+        envelope = self._catalog_signed_receipt(client)
+        envelope["receipt"]["receipt_quote"]["price"] = 80.0
+        envelope["receipt_signature"] = self._catalog_receipt_signature(envelope["receipt"])
+        envelope["receipt_payload"] = json.dumps(envelope["receipt"], sort_keys=True, separators=(",", ":"),
+                                                 ensure_ascii=True, allow_nan=False)
+        # An ordinary JSON/JavaScript hop preserves numeric value, not 80.0's spelling.
+        envelope["receipt"]["receipt_quote"]["price"] = 80
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(envelope).encode(), headers={"Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+        with urlopen(request, timeout=15) as response:
+            result = json.load(response)
+        self.assertTrue(result["model_check"]["evaluated"], result)
+        self.assertTrue(result["model_check"]["margin_eligible"])
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["executed"])
+
+    def test_catalog_quote_rejects_a_changed_view_of_the_opaque_signed_payload(self):
+        client = "catalog-quote-opaque-mismatch"
+        owner, _ = self._login_cookie("catalog-quote-opaque-mismatch@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {"costBySku": {"SYNTHETIC-FULL": 40}}, [])
+        envelope = self._catalog_signed_receipt(client)
+        envelope["receipt_payload"] = json.dumps(envelope["receipt"], sort_keys=True, separators=(",", ":"),
+                                                 ensure_ascii=True, allow_nan=False)
+        envelope["receipt"]["receipt_quote"]["shipping_cost"] = 0
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(envelope).encode(), headers={"Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+        with urlopen(request, timeout=15) as response:
+            result = json.load(response)
+        self.assertFalse(result["model_check"]["evaluated"])
+        self.assertIn("official_receipt_payload_mismatch", result["data_gaps"])
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["executed"])
+
+    def test_catalog_quote_rechecks_receipt_expiration_after_model_evaluation(self):
+        client = "catalog-quote-expiry-race"
+        owner, cookie = self._login_cookie("catalog-quote-expiry-race@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        fiscal = {"taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 24,
+                  "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed"}
+        self._post_json("/api/finance-profile", {"skuChanges": [{"sku": "SYNTHETIC-FULL",
+                        "cost": 40, "expectedCost": None, "fiscal": fiscal, "expectedFiscal": None}]},
+                        {"Cookie": cookie})
+        payload = self._catalog_signed_receipt(client)
+        for offset, evaluated in ((-.001, True), (0, False), (1, False)):
+            with self.subTest(expiry_offset=offset):
+                clock = [payload["receipt"]["observed_at"] + 1]
+
+                def external_model(*args, **kwargs):
+                    clock[0] = payload["receipt"]["expires_at"] + offset
+                    return subprocess.CompletedProcess(args[0], 0,
+                            stdout='{"available":true,"margin":99}', stderr="")
+
+                with patch("catalog_full_finance.time.time", side_effect=lambda: clock[0]), \
+                        patch("catalog_full_finance.subprocess.run", side_effect=external_model):
+                    result = self._post_json("/internal/catalog-full/quote", payload,
+                                             {"X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                self.assertIs(result["model_check"]["evaluated"], evaluated, result)
+                if not evaluated:
+                    self.assertIn("official_receipt_expired_or_invalid", result["data_gaps"])
+                    self.assertNotIn("margin_eligible", result["model_check"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+                self.assertFalse(result["executed"])
+
+    def test_catalog_quote_rejects_expired_tampered_or_foreign_receipts_before_model_evaluation(self):
+        client = "catalog-quote-receipt-proof"
+        owner, _ = self._login_cookie("catalog-quote-receipt-proof@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {
+            "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
+                "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 20,
+                "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
+            }},
+        }, [])
+        # A structurally valid five-minute receipt, already expired five minutes ago.
+        expired = self._catalog_signed_receipt(client, observed_before=600)
+        tampered = self._catalog_signed_receipt(client)
+        tampered["receipt"]["receipt_quote"]["shipping_cost"] = 0
+        foreign = self._catalog_signed_receipt("another-catalog-account")
+        foreign["client_id"] = client
+        for payload, gap in ((expired, "official_receipt_expired_or_invalid"),
+                             (tampered, "official_receipt_signature_invalid"),
+                             (foreign, "official_receipt_binding_invalid")):
+            with self.subTest(gap=gap):
+                request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                                  data=json.dumps(payload).encode(), headers={
+                                      "Content-Type": "application/json",
+                                      "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                                  })
+                with urlopen(request, timeout=15) as response:
+                    result = json.load(response)
+                self.assertFalse(result["model_check"]["evaluated"])
+                self.assertIn(gap, result["data_gaps"])
+                self.assertNotIn("margin_eligible", result["model_check"])
+                self.assertEqual(result["price_quotes"], [])
+                self.assertFalse(result["financial_quotes_verified"])
+
+    def test_catalog_quote_does_not_invent_a_minimum_margin_when_the_policy_is_missing(self):
+        client = "catalog-quote-no-margin-policy"
+        owner, _ = self._login_cookie("catalog-quote-no-margin-policy@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {
+            "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
+                "taxRegime": "simple", "simpleTaxRate": 6,
+                "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
+            }},
+        }, [])
+        payload = self._catalog_signed_receipt(client)
+        payload["margin_verified"] = True
+        payload["minimumMarginPercent"] = 0
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(payload).encode(), headers={
+                              "Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                          })
+        with urlopen(request, timeout=15) as response:
+            result = json.load(response)
+        self.assertFalse(result["model_check"]["evaluated"])
+        self.assertIn("minimum_margin_missing_or_invalid", result["data_gaps"])
+        self.assertEqual(result["price_quotes"], [])
+
+    def test_catalog_quote_blocks_out_of_range_saved_numbers_without_a_traceback(self):
+        client = "catalog-quote-extreme-number"
+        owner, _ = self._login_cookie("catalog-quote-extreme-number@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        for origin in ("saved_cost", "signed_receipt"):
+            with self.subTest(origin=origin):
+                db.upsert_intelligence_finance_cache(owner, client, {
+                    "costBySku": {"SYNTHETIC-FULL": 10 ** 400 if origin == "saved_cost" else 40},
+                    "fiscalBySku": {"SYNTHETIC-FULL": {
+                        "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 20,
+                        "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
+                    }},
+                }, [])
+                payload = self._catalog_signed_receipt(client)
+                if origin == "signed_receipt":
+                    payload["receipt"]["receipt_quote"]["price"] = 10 ** 400
+                    payload["receipt_signature"] = self._catalog_receipt_signature(payload["receipt"])
+                request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                                  data=json.dumps(payload).encode(), headers={
+                                      "Content-Type": "application/json",
+                                      "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                                  })
+                with urlopen(request, timeout=15) as response:
+                    result = json.load(response)
+                self.assertFalse(result["model_check"]["evaluated"])
+                self.assertIn("financial_numeric_input_missing", result["data_gaps"])
+                self.assertEqual(result["price_quotes"], [])
+
+
+    def test_catalog_quote_parallel_checks_share_the_render_capacity_without_overlapping(self):
+        client = "catalog-quote-capacity"
+        owner, _ = self._login_cookie("catalog-quote-capacity@example.com")
+        db.upsert_user_ml_link(owner, client, ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, client, {
+            "costBySku": {"SYNTHETIC-FULL": 40}, "fiscalBySku": {"SYNTHETIC-FULL": {
+                "taxRegime": "simple", "simpleTaxRate": 6, "minimumMarginPercent": 20,
+                "icmsStDecision": "included_in_cost", "evidenceStatus": "user_informed",
+            }},
+        }, [])
+        entered, release = threading.Event(), threading.Event()
+        real_run = subprocess.run
+        results, errors = [], []
+
+        def delayed_external_process(*args, **kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("synthetic process barrier timed out")
+            return real_run(*args, **kwargs)
+
+        def request_quote():
+            request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                              data=json.dumps(self._catalog_signed_receipt(client)).encode(), headers={
+                                  "Content-Type": "application/json",
+                                  "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                              })
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+
+        def first_request():
+            try:
+                results.append(request_quote())
+            except Exception as exc:
+                errors.append(exc)
+
+        # Delay only the OS subprocess boundary; the model and HTTP/DB paths are real.
+        with patch("catalog_full_finance.subprocess.run", side_effect=delayed_external_process):
+            worker = threading.Thread(target=first_request)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5), "first HTTP request did not reach the Node boundary")
+                second = request_quote()
+                self.assertFalse(second["model_check"]["evaluated"])
+                self.assertIn("financial_model_busy", second["data_gaps"])
+                self.assertEqual(second["price_quotes"], [])
+            finally:
+                release.set()
+                # HTTP and subprocess have deadlines; never restore the boundary
+                # or delete shared fixtures while the owned request is alive.
+                worker.join()
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(results[0]["model_check"]["evaluated"])
+
+
+
+
+    def test_catalog_quote_saved_finance_does_not_certify_unproved_receipts(self):
+        owner, _ = self._login_cookie("catalog-quote-saved-finance@example.com")
+        db.upsert_user_ml_link(owner, "catalog-quote-saved-finance", ml_user_id="42", seller_id="42")
+        db.upsert_intelligence_finance_cache(owner, "catalog-quote-saved-finance", {
+            "costBySku": {"SYNTHETIC-FULL": 40},
+            "fiscalBySku": {"SYNTHETIC-FULL": {"taxRegime": "simple", "simpleTaxRate": 6}},
+        }, [])
+        payload = {"client_id": "catalog-quote-saved-finance", "seller_id": "42",
+                   "margin_verified": True, "promotion_compatibility_verified": True,
+                   "competitiveness_verified": True, "receipt_quote": {
+                       "available": True, "price": 80, "receipt_before_cost_tax": 64,
+                       "sale_fee": 8, "shipping_cost": 8, "rebate": 0,
+                   }}
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(payload).encode(), headers={
+                              "Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                          })
+        with urlopen(request, timeout=15) as response:
+            result = json.load(response)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(result["status"], "strategy_without_values")
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["financial_quotes_verified"])
+        self.assertIn("financial_quote_producer_pending", result["data_gaps"])
+        self.assertFalse(result["executed"])
+        self.assertNotIn("profile", result)
+
+    def test_catalog_quote_rejects_invalid_and_oversized_requests_without_values(self):
+        for raw in (b"null", b"[]", b"{", b"{}", b" " * 128_001,
+                    b'{"nested":' + b'[' * 40_000 + b'0' + b']' * 40_000 + b'}',
+                    b'{"client_id":"synthetic","seller_id":42}'):
+            with self.subTest(body_length=len(raw)):
+                request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                                  data=raw, headers={"Content-Type": "application/json",
+                                                    "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret"})
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(request, timeout=15)
+                response = caught.exception
+                try:
+                    self.assertEqual(response.code, 400)
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertEqual(json.load(response), {"ok": False, "error": "invalid_quote_request"})
+                finally:
+                    response.close()
+
+    def test_catalog_quote_rejects_unauthorized_or_mismatched_account_requests(self):
+        owner, _ = self._login_cookie("catalog-quote-isolation@example.com")
+        db.upsert_user_ml_link(owner, "catalog-quote-isolation", ml_user_id="42", seller_id="42")
+        for secret, client_id, seller_id, expected_status in (
+            ("", "catalog-quote-isolation", "42", 401),
+            ("wrong-secret", "catalog-quote-isolation", "42", 401),
+            ("wrong-é", "catalog-quote-isolation", "42", 401),
+            ("local-worker-secret", "unknown-catalog-account", "42", 403),
+            ("local-worker-secret", "catalog-quote-isolation", "43", 403),
+        ):
+            with self.subTest(client=client_id, seller=seller_id, status=expected_status):
+                request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                                  data=json.dumps({"client_id": client_id, "seller_id": seller_id}).encode(),
+                                  headers={"Content-Type": "application/json",
+                                           "X-COMPETITIVE-WORKER-SECRET": secret})
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(request, timeout=15)
+                response = caught.exception
+                try:
+                    self.assertEqual(response.code, expected_status)
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    result = json.load(response)
+                    self.assertFalse(result["ok"])
+                    self.assertNotIn("price_quotes", result)
+                    self.assertNotIn("profile", result)
+                finally:
+                    response.close()
+
+    def test_catalog_quote_does_not_accept_caller_margin_flags_without_saved_finance(self):
+        owner, _ = self._login_cookie("catalog-quote-synthetic@example.com")
+        db.upsert_user_ml_link(owner, "catalog-quote-synthetic", ml_user_id="42", seller_id="42")
+        payload = {
+            "client_id": "catalog-quote-synthetic", "seller_id": "42",
+            "full_item_id": "MLB1", "outside_item_id": "MLB2",
+            "margin_verified": True, "promotion_compatibility_verified": True,
+            "competitiveness_verified": True,
+        }
+        request = Request(self.base_url + "/internal/catalog-full/quote", method="POST",
+                          data=json.dumps(payload).encode(), headers={
+                              "Content-Type": "application/json",
+                              "X-COMPETITIVE-WORKER-SECRET": "local-worker-secret",
+                          })
+        with urlopen(request, timeout=15) as response:
+            self.assertEqual(response.status, 200)
+            result = json.load(response)
+        self.assertEqual(result["status"], "strategy_without_values")
+        self.assertEqual(result["price_quotes"], [])
+        self.assertFalse(result["financial_quotes_verified"])
+        self.assertIn("financial_profile_missing", result["data_gaps"])
+        self.assertFalse(result["executed"])
+
     @classmethod
     def setUpClass(cls):
         db.init_db()

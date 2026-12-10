@@ -107,6 +107,7 @@
         "gerar_dashboard_ads_ml.py",
         "auth.py",
         "beta_bridge.py",
+        "catalog_full_finance.py",
         "test_regression_001_snapshot_integrity.py",
         "test_finance_profile_persistence.py",
         "test_fiscal_profile_ui.py",
@@ -137,6 +138,34 @@
             "test_online_periods.OnlinePeriodTests.test_never_sold_listing_requires_active_status_and_creation_coverage",
             "test_antiregression_hook.AntiregressionStopHookTests"
           ],
+          "blocking": true
+        },
+        {
+          "command": ["{python}", "-m", "unittest", "-v",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_evaluates_two_distinct_offers_against_one_saved_profile",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_an_unbound_or_incomplete_pair_before_model_access",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rechecks_the_first_offer_after_the_second_model_finishes",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rechecks_the_first_deadline_after_the_second_model_finishes",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_checks_saved_margin_with_the_existing_model_without_releasing_prices",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_revalidates_only_its_saved_sku_after_concurrent_profile_edits",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rechecks_receipt_expiration_after_model_evaluation",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_uses_the_purchase_tax_decision_saved_by_the_existing_http_profile",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_uses_saved_real_inputs_without_crediting_net_product_cost_twice",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_uses_explicit_presumed_rate_without_reusing_simple_or_real_defaults",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_detailed_profiles_keep_unknown_rates_and_credit_decisions_blocked",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_keeps_saved_freight_credits_and_difal_in_the_existing_model",
+            "test_integrations.HTTPRouteTests.test_finance_profile_rejects_overflowing_costs_without_saving_or_server_errors",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_preserves_the_signed_payload_across_numeric_json_roundtrips",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_a_changed_view_of_the_opaque_signed_payload",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_expired_tampered_or_foreign_receipts_before_model_evaluation",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_does_not_invent_a_minimum_margin_when_the_policy_is_missing",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_parallel_checks_share_the_render_capacity_without_overlapping",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_blocks_out_of_range_saved_numbers_without_a_traceback",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_drains_bounded_rejected_uploads_before_closing_the_connection",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_unauthorized_or_mismatched_account_requests",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_does_not_accept_caller_margin_flags_without_saved_finance",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_saved_finance_does_not_certify_unproved_receipts",
+            "test_integrations.HTTPRouteTests.test_catalog_quote_rejects_invalid_and_oversized_requests_without_values"],
           "blocking": true
         }
       ]

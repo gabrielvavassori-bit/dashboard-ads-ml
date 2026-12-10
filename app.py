@@ -3584,7 +3584,7 @@ class Handler(BaseHTTPRequestHandler):
                     if len(json.dumps(fiscal_patch if partial else fiscal, ensure_ascii=True).encode("utf-8")) > 50_000:
                         raise ValueError("Dados fiscais do SKU excedem o limite permitido.")
                     for value in (cost, expected_cost):
-                        if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0 or value > 1e15):
+                        if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 1e15 or not math.isfinite(value)):
                             raise ValueError("Custo do SKU invalido.")
                     cleaned = {"sku": sku, "expectedFiscal": expected_fiscal}
                     if "cost" in change:
@@ -4566,6 +4566,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/internal/beta/access-sync":
                 self._post_internal_beta_access_sync()
                 return
+            if path == "/internal/catalog-full/quote":
+                self._post_catalog_full_quote()
+                return
             if beta_config.BETA_MODE and (path == "/admin" or path.startswith("/admin/")):
                 _read_and_discard_body(self)
                 _send_json(self, {"ok": False, "error": "Admin gerenciado no ambiente original."}, 403)
@@ -4631,6 +4634,78 @@ class Handler(BaseHTTPRequestHandler):
             _send_html(self, templates.render_error_page(str(exc), tb), 500)
 
     # ----------- Handlers especificos -----------
+
+    def _reject_catalog_quote(self, error, status, unread_body_size=0):
+        # Complete small rejected uploads before closing, avoiding resets while
+        # clients are still sending. Bound both bytes and total drain time.
+        if 0 < unread_body_size <= 128_001:
+            previous_timeout = self.connection.gettimeout()
+            deadline = time.monotonic() + 2
+            try:
+                remaining = unread_body_size
+                while remaining:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        break
+                    self.connection.settimeout(timeout)
+                    chunk = self.rfile.read1(min(remaining, 16_384))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.connection.settimeout(previous_timeout)
+        self.close_connection = True
+        _send_json(self, {"ok": False, "error": error}, status, private=True)
+
+    def _post_catalog_full_quote(self):
+        # This internal read never trusts caller-supplied financial verdicts.
+        try:
+            body_size = int(self.headers.get("Content-Length", "0"))
+        except (ValueError, TypeError):
+            body_size = 0
+        expected = os.environ.get("DASH_ADS_INTERNAL_SECRET") or os.environ.get("COMPETITIVE_WORKER_SECRET", "")
+        supplied = (self.headers.get("X-COMPETITIVE-WORKER-SECRET")
+                    or self.headers.get("X-Internal-Secret")
+                    or self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+        if not expected or not supplied or not secrets.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8")):
+            self._reject_catalog_quote("unauthorized", 401, body_size)
+            return
+        body_read_started = False
+        try:
+            if not 0 < body_size <= 128_000:
+                raise ValueError("invalid_body_size")
+            body_read_started = True
+            payload = _parse_json_body(self)
+            client_id, seller_id = payload.get("client_id"), payload.get("seller_id")
+            if (not isinstance(client_id, str) or not client_id or len(client_id) > 120
+                    or not isinstance(seller_id, str) or not seller_id.isascii() or not seller_id.isdigit()):
+                raise ValueError("invalid_account_identity")
+        except (ValueError, TypeError, RecursionError):
+            self._reject_catalog_quote("invalid_quote_request", 400, 0 if body_read_started else body_size)
+            return
+        links = [link for link in db.list_active_ml_accounts_for_admin() if link["client_id"] == client_id]
+        if not links or any(str(link.get("ml_user_id") or "") != seller_id for link in links):
+            _send_json(self, {"ok": False, "error": "account_identity_unverified"}, 403, private=True)
+            return
+        profile = db.get_intelligence_finance_cache(links[0]["user_id"], client_id, include_sale_costs=False)["profile"]
+        # The numeric producer is intentionally not enabled until its verified
+        # financial, commercial, stock and expiry checks are all implemented.
+        gap = "financial_profile_missing" if not profile else "financial_quote_producer_pending"
+        check = {"evaluated": False}
+        if profile:
+            from catalog_full_finance import check_receipt_margin, check_receipt_pair
+            evaluate = check_receipt_pair if "offer_receipts" in payload else check_receipt_margin
+            check = evaluate(
+                profile, payload, expected, _online_dashboard_semaphore,
+                read_current_profile=lambda: db.get_intelligence_finance_cache(
+                    links[0]["user_id"], client_id, include_sale_costs=False)["profile"],
+            )
+        _send_json(self, {"ok": True, "status": "strategy_without_values", "price_quotes": [],
+                          "financial_quotes_verified": False, "data_gaps": [gap, *check.pop("data_gaps", [])],
+                          "model_check": check, "executed": False},
+                   private=True)
 
     def _post_select_ml_account(self):
         user, token = _current_user(self)

@@ -499,7 +499,7 @@ def _json_object(value):
         return {}
 
 
-def get_intelligence_finance_cache(user_id, client_id):
+def get_intelligence_finance_cache(user_id, client_id, *, include_sale_costs=True):
     client_id = str(client_id or "").strip()
     if not client_id:
         return {"profile": {}, "saleCosts": []}
@@ -518,7 +518,7 @@ def get_intelligence_finance_cache(user_id, client_id):
             """SELECT * FROM intelligence_sale_costs
                WHERE user_id=? AND client_id=? ORDER BY sale_date, id""",
             (user_id, client_id),
-        ).fetchall()
+        ).fetchall() if include_sale_costs else []
         result_profile = {}
         if profile:
             result_profile = {
