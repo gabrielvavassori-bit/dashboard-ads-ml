@@ -8,6 +8,7 @@ import math
 from datetime import datetime
 import unicodedata
 import xml.etree.ElementTree as ET
+from offline_history import attach_history, account_series
 
 
 BASE_DIR = pathlib.Path.cwd()
@@ -758,6 +759,8 @@ def read_raw_sales(sales_file, *, date_from=None, date_to=None, audit=None):
     revenue_col = header["Receita por produtos (BRL)"]
     title_col = header["Título do anúncio"]
     unit_price_col = header["Preço unitário de venda do anúncio (BRL)"]
+    order_col = header.get("N.º de venda")
+    observations = {}
     start = datetime.fromisoformat(date_from).date() if date_from else None
     cutoff = datetime.fromisoformat(date_to).date() if date_to else None
     excluded_before = 0
@@ -853,6 +856,18 @@ def read_raw_sales(sales_file, *, date_from=None, date_to=None, audit=None):
         item["units"] += units
         item["salesRevenueComplete"] &= product_revenue is not None
         item["productRevenue"] += product_revenue or 0
+        if sale_dt:
+            day = observations.setdefault(code, {}).setdefault(sale_dt.date(), {
+                "units": 0, "revenue": 0, "revenue_ok": True,
+                "orders": set(), "orders_ok": True,
+            })
+            day["units"] += units
+            day["revenue"] += product_revenue or 0
+            day["revenue_ok"] &= product_revenue is not None
+            order = text(row.get(order_col)) if order_col else ""
+            day["orders_ok"] &= bool(order)
+            if order:
+                day["orders"].add(order)
 
     total_units = sum(item["units"] for item in sales.values())
     total_revenue = sum(item["productRevenue"] for item in sales.values())
@@ -885,6 +900,7 @@ def read_raw_sales(sales_file, *, date_from=None, date_to=None, audit=None):
             "lastObservedSale": last_observed.isoformat() if last_observed else "",
             "multiSkuMlbCount": sum(item["skuIsReference"] for item in sales.values()),
         })
+    attach_history(sales, observations, start, cutoff, order_ids_available=bool(order_col))
     return sales
 
 
@@ -1426,6 +1442,7 @@ def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
     }
     return {
         "kpis": kpis,
+        "accountDailySeries": account_series(sales.values()) if sales_source == "virgem" else [],
         "offlineDiagnostics": offline_diagnostics,
         "meta": {
             "period": ads_period,
@@ -1799,7 +1816,7 @@ def render_dashboard(data):
     </script>
     """
     account_daily_chart = ""
-    if online_mode.get("enabled"):
+    if online_mode.get("enabled") or data.get("accountDailySeries"):
         account_daily_chart = """
     <section class="card daily-chart-card account-daily-chart-card" data-account-daily-chart data-daily-chart data-chart-key="account">
       <div class="chart-head">
@@ -1821,6 +1838,12 @@ def render_dashboard(data):
       <p class="note">Consolidacao diaria de todos os anuncios e produtos no periodo selecionado.</p>
     </section>
     """
+    if account_daily_chart and not online_mode.get("enabled"):
+        account_daily_chart = account_daily_chart.replace(
+            'Consolidacao diaria de todos os anuncios e produtos no periodo selecionado.',
+            'Observacao do XLSX na janela do Ads. Dias sem linhas = nenhuma venda no arquivo, nao comprovacao da API. '
+            'Pedidos por anuncio; um pedido com varios anuncios pode contar em mais de um. '
+            'Receita sem MLB nao e distribuida. Sem visitas ou Ads diarios, essas metricas ficam N/D.')
     return f"""<!doctype html>
 <html lang="pt-BR">
 <head>
@@ -3660,6 +3683,13 @@ def render_dashboard(data):
         current.partial = Boolean(current.partial || row.partial);
         current.salesPresent = Boolean(current.salesPresent || row.salesPresent);
         current.adsPresent = Boolean(current.adsPresent || row.adsPresent);
+        if (row.availableMetrics) {{
+          current.source = row.source;
+          if (!current.availableMetrics) current.availableMetrics = {{...row.availableMetrics}};
+          else Object.keys(current.availableMetrics).forEach(name => {{
+            if (name !== 'price') current.availableMetrics[name] = Boolean(current.availableMetrics[name] && row.availableMetrics[name]);
+          }});
+        }}
         current.units += Number(row.units || 0);
         current.revenue += Number(row.revenue || 0);
         current.adsRevenue += Number(row.adsRevenue || 0);
@@ -3678,6 +3708,7 @@ def render_dashboard(data):
         .map(row => ({{
           ...row,
           price:row.units > 0 ? row.revenue / row.units : row.priceFallback,
+          ...(row.availableMetrics ? {{availableMetrics:{{...row.availableMetrics, price:row.availableMetrics.revenue && row.units > 0}}}} : {{}}),
           roas:row.investment > 0 ? row.adsRevenue / row.investment : 0,
           tacos:row.tacosBaseRevenue > 0 ? row.investment / row.tacosBaseRevenue : 0,
         }}))
@@ -3850,6 +3881,7 @@ def render_dashboard(data):
       return {{min:Math.max(0, rawMin - padding), max:rawMax + padding}};
     }}
     function chartMetricAvailable(row, metric) {{
+      if (row.availableMetrics) return row.availableMetrics[metric] === true;
       if (['visits','cancelledOrders'].includes(metric)) return typeof row[metric] === 'number' && Number.isFinite(row[metric]);
       if (!row.partial) return true;
       if (['adsRevenue', 'investment', 'roas'].includes(metric)) return Boolean(row.adsPresent);
@@ -3860,7 +3892,8 @@ def render_dashboard(data):
       const sourceRows = JSON.parse(decodeURIComponent(root.dataset.chartSeries || '%5B%5D'));
       const rows = sourceRows;
       const independentMetric = ['visits','cancelledOrders'].includes(metric);
-      const hasPartial = independentMetric ? rows.some(row => !chartMetricAvailable(row, metric)) : rows.some(row => row.partial);
+      const offline = rows.some(row => row.source === 'offline_xlsx_observation');
+      const hasPartial = independentMetric || offline ? rows.some(row => !chartMetricAvailable(row, metric)) : rows.some(row => row.partial);
       const config = chartMetricConfig(metric);
       const comparisonRoot = root.querySelector('.period-chart-comparison');
       if (comparisonRoot) comparisonRoot.innerHTML = periodComparisonInline(metric);
@@ -3893,6 +3926,12 @@ def render_dashboard(data):
       const summaryLabel = ['roas', 'tacos'].includes(metric) ? 'Resultado do periodo' : 'Media do periodo';
       root.querySelector('.chart-summary').textContent = `${{config.label}} por dia. ${{summaryLabel}}: ${{config.format(average)}}.`;
       if (hasPartial) root.querySelector('.chart-summary').textContent = 'Dados parciais / cobertura nao comprovada: valores disponiveis, sujeitos a atualizacao. N/D = sem dados. Media e tendencia omitidas.';
+      if (offline) {{
+        if (comparisonRoot) comparisonRoot.textContent = 'Historico observado no XLSX; nao certifica cobertura diaria.';
+        root.querySelector('.chart-summary').textContent = hasPartial
+          ? 'XLSX: metrica ausente em um ou mais dias. N/D nao e zero; media e tendencia omitidas.'
+          : `${{config.label}} observado no XLSX por dia. Media do arquivo: ${{config.format(average)}}.`;
+      }}
       if (!rows.length || (metric === 'price' && !values.some(value => value > 0))) {{
         canvas.innerHTML = '<div class="muted" style="padding:28px">O snapshot ainda nao possui preco diario suficiente para esta visualizacao.</div>';
         return;
@@ -3967,7 +4006,9 @@ def render_dashboard(data):
         <div class="chart-tooltip-row ${{metric === 'price' ? 'active' : ''}}"><span>Preco medio</span><span>${{safe(priceText)}}</span></div>`;
       const relativeX = hitRect.left - stageRect.left + hitRect.width / 2;
       if (row.partial) {{
-        tooltip.insertAdjacentHTML('afterbegin', '<div style="color:#92400e;font-weight:700">* Parcial — cobertura nao comprovada</div>');
+        tooltip.insertAdjacentHTML('afterbegin', row.source === 'offline_xlsx_observation'
+          ? '<div style="color:#92400e;font-weight:700">Observado no XLSX — sem certificacao da API</div>'
+          : '<div style="color:#92400e;font-weight:700">* Parcial — cobertura nao comprovada</div>');
         const metrics = ['revenue','adsRevenue','investment','roas','tacos','units','orders','price'];
         tooltip.querySelectorAll('.chart-tooltip-row').forEach((entry,index) => {{
           if (!chartMetricAvailable(row, metrics[index])) entry.lastElementChild.textContent = 'N/D — sem dados';
@@ -4009,6 +4050,12 @@ def render_dashboard(data):
         return;
       }}
       root.dataset.chartSeries = encodeURIComponent(JSON.stringify(sourceRows));
+      if (sourceRows.some(row => row.source === 'offline_xlsx_observation')) {{
+        root.querySelectorAll('[data-chart-metric]').forEach(button => {{
+          button.disabled = !sourceRows.some(row => chartMetricAvailable(row, button.dataset.chartMetric));
+          if (button.disabled) button.title = 'N/D: nao informado por dia neste arquivo';
+        }});
+      }}
       root.dataset.targetRoas = '';
       root.dataset.campaignBudget = '';
       activateDailyCharts();
@@ -4064,6 +4111,11 @@ def render_dashboard(data):
       if (!rows.length) return `<div class="detail-block detail-block-wide"><h3>Vendas diarias do periodo</h3><div class="muted">A serie diaria ainda nao foi entregue pelo snapshot desta conta. Nenhum zero foi inventado.</div></div>`;
       const key = detailKey(item);
       const encoded = encodeURIComponent(JSON.stringify(rows));
+      if (rows.some(row => row.source === 'offline_xlsx_observation')) {{
+        const buttons = [['revenue','Faturamento'],['units','Unidades'],['orders','Pedidos por anuncio'],['price','Preco medio']]
+          .map(([metric,label]) => `<button class="chart-metric-button" type="button" data-chart-metric="${{metric}}" ${{rows.some(row => chartMetricAvailable(row, metric)) ? '' : 'disabled'}}>${{label}}</button>`).join('');
+        return `<div class="detail-block detail-block-wide daily-chart-card" data-daily-chart data-chart-key="${{safe(key)}}" data-chart-series="${{safe(encoded)}}"><div class="chart-head"><div><h3>Desempenho diario do produto — XLSX</h3><div class="chart-summary"></div></div><div class="chart-metric-tabs">${{buttons}}</div></div><div class="chart-stage"><div class="chart-canvas"></div><div class="chart-tooltip"></div></div><p class="note">Observacao do arquivo. Dia sem linha significa nenhuma venda no arquivo, nao cobertura certificada. Sem visitas/conversao ou Ads diarios.</p></div>`;
+      }}
       const campaignConfig = campaignConfigFor(item);
       const configText = value => value == null ? 'Nao informado' : value;
       const budgetText = campaignConfig.count > 1 ? `${{campaignConfig.count}} configuracoes de campanha` : configText(campaignConfig.budget == null ? null : brl(campaignConfig.budget));
@@ -6175,6 +6227,8 @@ def render_dashboard(data):
       (Array.isArray(source) ? source : [source]).forEach(add);
       const items = [...byCode.values()];
       const first = items[0] && items[0].performance7d;
+      const offlineNote = first?.source === 'offline_xlsx_observation'
+        ? '<div class="metrics-float-note">XLSX: pedidos por anuncio observados no arquivo, conforme os estados exportados. Dias sem linhas nao comprovam ausencia de vendas na API. Nao e dado ao vivo nem cobertura certificada.</div>' : '';
       const sameWindow = first && items.every(item => item.performance7d &&
         ['date_from', 'previous_to', 'current_from', 'date_to'].every(key => item.performance7d[key] === first[key]));
       function sumMetric(name, period) {{
@@ -6207,7 +6261,7 @@ def render_dashboard(data):
         return `<span>${{label}}</span><span>${{previous === null ? 'N/D' : formatted(previous) + suffix}}</span><b>${{current === null ? 'N/D' : formatted(current) + suffix}}</b><span class="${{difference < 0 ? 'down' : difference > 0 ? 'up' : ''}}">${{difference === null ? 'N/D' : signed(difference) + (points ? ' pp' : '')}}</span><span class="${{variation < 0 ? 'down' : variation > 0 ? 'up' : ''}}">${{variation === null ? 'N/D' : signed(variation) + (points ? ' pp' : '%')}}</span>`;
       }}
       const tip = `<strong>Em comparação ao período anterior:</strong><div class="metrics-float-period">Atual: ${{dateLabel(first?.current_from)}} a ${{dateLabel(first?.date_to)}}<br>Anterior: ${{dateLabel(first?.date_from)}} a ${{dateLabel(first?.previous_to)}}</div><div class="metrics-float-grid"><span></span><span class="muted">Anterior</span><span class="muted">Atual</span><span class="muted">Diferença</span><span class="muted">Variação</span>${{tipRow('Visitas', visits, priorVisits)}}${{tipRow('Vendas', sales, priorSales)}}${{tipRow('Conversão', conversion, priorConversion, true)}}</div><div class="metrics-float-note">Vendas = pedidos. Conversão = pedidos ÷ visitas. A diferença da conversão é em pontos percentuais. N/D indica histórico incompleto ou ausência de base para comparação.</div>`;
-      return `<div class="metrics-7d" tabindex="0" aria-label="Comparação de desempenho dos últimos 7 dias" data-metrics-tip="${{encodeURIComponent(tip)}}"><span>Vendas 7d: <b>${{sales === null ? 'N/D' : formatted(sales)}}</b>${{trend(sales, priorSales)}}</span>
+      return `<div class="metrics-7d" tabindex="0" aria-label="Comparação de desempenho dos últimos 7 dias" data-metrics-tip="${{encodeURIComponent(offlineNote + tip)}}"><span>Vendas 7d${{offlineNote ? ' (XLSX)' : ''}}: <b>${{sales === null ? 'N/D' : formatted(sales)}}</b>${{trend(sales, priorSales)}}</span>
         <span>Visitas: <b>${{visits === null ? 'N/D' : formatted(visits)}}</b>${{trend(visits, priorVisits)}}</span>
         <span>Conversão: <b>${{conversion === null ? 'N/D' : formatted(conversion) + '%'}}</b>${{trend(conversion, priorConversion, true)}}</span></div>`;
     }}
