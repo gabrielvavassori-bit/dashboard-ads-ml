@@ -50,7 +50,19 @@ legados de fixtures/arquivos/sockets na suíte, não uma prova de recursos sem
 vazamentos. Revisão do código fef34ca e catálogo690f894:Standards0/Spec0,
 contra a42445b no Dash e a86f97f no catálogo. Conferência dos vínculos:
 24 testes no comando local,24 no central,24 nos metadados, sem duplicação
-ou divergência de comandos. CI desta revisão ainda requer resultado próprio.
+ou divergência de comandos. HEAD5be5e8c passou CIs48441839696/48441827755;
+catálogo1cabc9f passou CI48441843427. Complementos documentais posteriores
+precisam ser conferidos pelo próprio HEAD, sem atribuir a eles esses resultados.
+
+Ensaio controlado entre produtor4afa14b e consumidor5be5e8c:dois envelopes
+emitidos pelo HTTP real do produtor, passagem por JSON.parse/stringify e
+POST ao HTTP real do Dash, com Node financeiro real e bancos temporários.
+As10 consultas externas foram GETs sintéticos interceptados; nenhuma chamada
+ML real. O par foi avaliado, frete adulterado e conta estrangeira recusados;
+nenhum preço liberado/executado. O primeiro ensaio completou as assertivas,
+mas falhou na limpeza do harness ao chamar tearDownModule inexistente;
+corrigido para unittest.doModuleCleanups, a repetição completa terminou exit0.
+Este ensaio não comprova o percurso MCP/Hermes ou contexto Full completo.
 Nenhuma chamada ML, mensagem Telegram, deploy ou escrita de preço nesta fatia.
 
 ## Estado atual — complemento de regimes detalhados
