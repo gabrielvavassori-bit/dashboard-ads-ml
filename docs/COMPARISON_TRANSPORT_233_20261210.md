@@ -25,6 +25,14 @@ mockados. Testes novos usam servidor HTTP sintetico e bancos temporarios.
 Suite completa:473 testes114.675s OK. Guard por app.py/componente comparacao
 com --run:exit0. CI/publicacao/runtime devem ser registrados separadamente.
 
+### Integracao com correcao paralela
+
+Durante a revisao, origin/main avancou de24682e4 para c273d49 (PR130), aumentando
+o timeout de comparacao de18 para45s. Incorporado por merge normal, preservando
+essa mudanca e seu teste. Esta fatia nao volta o prazo para18s e continua sem
+retries automaticos. Suite combinada:474 testes106.354s OK; guard relacionado
+app.py/comparacao --run exit0. CI do HEAD combinado ainda exige confirmacao.
+
 ## Auditoria somente leitura das 13 contas
 
 Em10/12/2026, revisao agente a45e707, janelas10/11–09/12 e11/10–09/11:
