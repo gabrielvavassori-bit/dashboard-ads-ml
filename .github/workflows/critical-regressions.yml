@@ -33,6 +33,7 @@ jobs:
           test_integrations.HTTPRouteTests.test_sales_intelligence_integrity_block_hides_online_recommendations
           test_antiregression_hook.AntiregressionStopHookTests
           test_offline_import.py
+          test_listing_performance_units.py
       - name: REGRESSION-090 Eduzz offline access and admin block
         env:
           RODAR_SCHEDULER: "0"

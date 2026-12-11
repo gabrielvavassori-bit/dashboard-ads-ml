@@ -46,12 +46,12 @@ class MainPerformance7dTests(unittest.TestCase):
         script = (
             "function performance7dInline(source)" + function +
             "console.log(performance7dInline([{code:'MLB1',title:'Produto',performance7d:{"
-            "current_from:'2026-09-16',date_to:'2026-09-22',"
+            "date_from:'2026-09-09',previous_to:'2026-09-15',current_from:'2026-09-16',date_to:'2026-09-22',"
             "sales:{complete:true,previous:20,current:10},"
             "visits:{complete:false,previous:100,current:50}}}]));"
         )
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
-        self.assertIn("Vendas 7d: <b>10</b>", result.stdout)
+        self.assertIn("Pedidos 7d: <b>10</b>", result.stdout)
         self.assertIn("Visitas: <b>N/D</b>", result.stdout)
         self.assertIn("Conversão: <b>N/D</b>", result.stdout)
 
@@ -70,7 +70,7 @@ class MainPerformance7dTests(unittest.TestCase):
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
         text = re.sub(r"<[^>]+>", " ", result.stdout)
         self.assertRegex(text, r"Anterior\s+Atual\s+Diferença\s+Variação")
-        self.assertRegex(text, r"Vendas\s+170\s+100\s+−70\s+−41,2%")
+        self.assertRegex(text, r"Pedidos\s+170\s+100\s+−70\s+−41,2%")
         self.assertRegex(text, r"Visitas\s+1\.000\s+500\s+−500\s+−50%")
         self.assertRegex(text, r"Conversão\s+17%\s+20%\s+\+3 pp\s+\+3 pp")
         self.assertIn("document.body.appendChild(metricsFloat)", html)

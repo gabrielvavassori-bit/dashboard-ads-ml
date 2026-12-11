@@ -1451,7 +1451,7 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
             "dailySeries": daily_series_by_item.get(code, []),
             "performance7d": {
                 **{key: latest_payload.get("performance_7d", {}).get(key) for key in
-                   ("date_from", "date_to", "previous_to", "current_from")},
+                   ("date_from", "date_to", "previous_to", "current_from", "schema_version", "timezone", "day_policy", "source")},
                 **latest_payload.get("performance_7d", {}).get("items", {}).get(code, {}),
             } if (
                 isinstance(latest_payload.get("performance_7d"), dict)
