@@ -12,10 +12,8 @@ def display_identity(raw, observation):
             result[field] = identity[field]
             if field == 'sku' and identity[field]:
                 result['sku_is_reference'] = identity.get('sku_is_reference') is not False
-    if identity.get('status') == 'observed':
-        for field in ('family_id','family_name','user_product_id','user_product_name'):
-            if not result.get(field) and isinstance(identity.get(field), str):
-                result[field] = identity[field]
+    # A stock observation enriches labels, never the snapshot's grouping contract.
+    # Keeping membership in its own source avoids stale browser-side regrouping.
     return result
 
 

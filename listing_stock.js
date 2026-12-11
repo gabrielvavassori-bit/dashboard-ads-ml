@@ -1,6 +1,25 @@
 (function () {
   'use strict';
   const cached = new Map();
+  const expiries = new Map();
+  function expireIdentity(observations) {
+    const now=Date.now();
+    observations.forEach(o=>{
+      const identity=o?.identity,at=Date.parse(identity?.observed_at || '');
+      if(identity?.status==='observed'&&(!Number.isFinite(at)||now<at||now-at>900000)) {
+        identity.status='last_known';
+        for(const field of ['family_id','family_name','user_product_id','user_product_name','status_code','logistic_type'])delete identity[field];
+      }
+    });
+  }
+  function watchExpiry(key, observations, redraw) {
+    expireIdentity(observations);
+    if(expiries.has(key))clearTimeout(expiries.get(key));
+    expiries.delete(key);
+    const now=Date.now(), deadlines=observations.map(o=>Date.parse(o?.stock?.observed_at || '')+900000)
+      .filter(at=>Number.isFinite(at)&&at>=now&&at<=now+900000);
+    if(deadlines.length)expiries.set(key,setTimeout(()=>{expiries.delete(key);expireIdentity(observations);redraw();},Math.max(1,Math.min(...deadlines)-now+1)));
+  }
   function describe(observation, now = Date.now()) {
     const stock = observation && observation.stock || {};
     const at = Date.parse(stock.observed_at || '');
@@ -17,8 +36,8 @@
     return [
       'Full' + (stock.full && stock.full.scope === 'sellable_full' ? ' vendável' : ' — localização') + ': ' + quantity('full'),
       'Próprio — localização: ' + quantity('own'),
-      'Disponibilidade da oferta: ' + ({active_reported:'anúncio ativo (não garante checkout)',
-        out_of_stock_reported:'sem estoque informado para esta condição',not_active_reported:'anúncio não ativo'}[stock.availability] || 'N/D'),
+      'Disponibilidade da oferta: ' + (fresh ? ({active_reported:'anúncio ativo (não garante checkout)',
+        out_of_stock_reported:'sem estoque informado para esta condição',not_active_reported:'anúncio não ativo'}[stock.availability] || 'N/D') : 'N/D — observação ausente ou desatualizada'),
       'Consulta: ' + (Number.isFinite(at) ? new Date(at).toLocaleString('pt-BR') : 'ainda não realizada'),
       reasons[stock.reason] || (!fresh ? 'Sem quantidade atual comprovada; N/D não significa zero.' : ''),
       'Full e próprio são origens independentes. Não somamos anúncios que compartilham o mesmo estoque.'
@@ -45,6 +64,7 @@
         describe(observation).forEach(text => {const p=document.createElement('div');p.textContent=text;section.appendChild(p);});
         const identity = observation.identity || {};
         if (identity.observed_at) {const note=document.createElement('small');note.textContent='Identificação '+(identity.status === 'last_known'?'última conhecida':'observada')+': '+identity.observed_at;section.appendChild(note);}
+        watchExpiry('stock:'+key,[observation],()=>{if(section.isConnected)draw();});
         if (csrfToken) {
           const button=document.createElement('button');button.type='button';button.textContent='Consultar estoque deste anúncio';
           button.style.cssText='display:block;width:auto;margin-top:8px';section.appendChild(button);
@@ -60,6 +80,7 @@
                 const note=document.createElement('div');note.textContent='Consulta indisponível: '+(data.error || 'fonte não comprovada')+(data.retry_after?' · aguarde '+data.retry_after+' segundos':'');section.appendChild(note);
               } else {
                 observation=data.observation;cached.set(key,observation);draw();
+                if(data.refresh_ok===false){const note=document.createElement('div');note.textContent='A fonte não confirmou a atualização'+(data.retry_after?'; aguarde '+data.retry_after+' segundos.':'.');section.appendChild(note);}
                 document.dispatchEvent(new CustomEvent('listing-observation-updated',{detail:{code:target.code,accountId:target.accountId,observation}}));
               }
             } catch(error) {const note=document.createElement('div');note.textContent='Não foi possível atualizar o estoque. Nenhum zero foi presumido.';section.appendChild(note);}
@@ -71,5 +92,13 @@
     });
     if(unique.size>20){const p=document.createElement('p');p.textContent='Mostrando 20 anúncios. Abra uma variação ou MLB para consultar os demais.';container.appendChild(p);}
   }
-  window.ListingStock={describe,render};
+  function applyIdentity(row,observation){
+    row.listingObservation=observation;
+    const identity=observation && observation.identity || {};
+    if(identity.status!=='observed')return;
+    for(const [target,source] of [['title','title'],['sku','sku'],['thumbnailUrl','thumbnail_url']])
+      if(typeof identity[source]==='string' && identity[source])row[target]=identity[source];
+    if(identity.sku)row.skuIsReference=identity.sku_is_reference!==false;
+  }
+  window.ListingStock={describe,render,applyIdentity,watchExpiry};
 })();

@@ -40,6 +40,7 @@ class ListingObservationTests(unittest.TestCase):
         result=display_identity(raw,{'identity':{'title':'Antigo','sku':'B','family_id':'F2','status':'last_known'}})
         self.assertEqual(result,raw)
         self.assertNotIn('family_id',display_identity({}, {'identity':{'family_id':'F2','status':'last_known'}}))
+        self.assertNotIn('family_id',display_identity({}, {'identity':{'family_id':'F2','status':'observed'}}))
         demo=anonymize_dashboard_data({'items':[{'code':'MLB1','listingObservation':{'stock':{'pool_id':'secret-pool'}}}]})
         self.assertNotIn('secret-pool',json.dumps(demo))
 
@@ -54,8 +55,17 @@ o.stock.full.quantity=null;text=window.ListingStock.describe(o,now).join('\n');
 if(!text.includes('Full — localização: N/D'))throw Error(text);
 text=window.ListingStock.describe(o,now+1000000).join('\n');
 if(!text.includes('Próprio — localização: N/D'))throw Error(text);
+if(text.includes('sem estoque informado para esta condição'))throw Error('expired availability');
 o.stock.own.quantity=true;text=window.ListingStock.describe(o,now).join('\n');
 if(!text.includes('Próprio — localização: N/D'))throw Error(text);
+let redraws=0,scheduled=null;const originalSet=global.setTimeout,originalClear=global.clearTimeout;
+global.setTimeout=(fn,delay)=>{scheduled={fn,delay};return 1};global.clearTimeout=()=>{};
+window.ListingStock.watchExpiry('test',[o],()=>redraws++);
+if(!scheduled||scheduled.delay<899000||scheduled.delay>900001)throw Error('missing expiry redraw');
+scheduled.fn();if(redraws!==1)throw Error('expiry callback');
+global.setTimeout=originalSet;global.clearTimeout=originalClear;
+const row={title:'old',revenue:12};window.ListingStock.applyIdentity(row,{identity:{status:'observed',title:'new',sku:'LAZ'}});
+if(row.title!=='new'||row.sku!=='LAZ'||row.revenue!==12)throw Error('identity update');
 '''
         result=subprocess.run(['node','-'],input=script,text=True,capture_output=True,encoding='utf-8')
         self.assertEqual(result.returncode,0,result.stderr)

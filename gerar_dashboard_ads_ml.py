@@ -6343,6 +6343,12 @@ def render_dashboard(data):
     window.addEventListener('scroll', hideMetricsFloat, true);
     window.addEventListener('resize', hideMetricsFloat);
     function renderTable() {{
+      if (!IS_OFFLINE && window.ListingStock) {{
+        const observations=[];
+        const visit=row=>{{observations.push(row.listingObservation);(row.children||[]).forEach(visit);}};
+        for(const key of ['items','skuAds','campaignAds']) (DATA[key]||[]).forEach(visit);
+        window.ListingStock.watchExpiry('main-table',observations,renderTable);
+      }}
       renderAlerts();
       detailItems.clear();
       const q = document.getElementById('search').value.toLowerCase();
@@ -6628,7 +6634,7 @@ def render_dashboard(data):
     }});
     document.addEventListener('listing-observation-updated', event => {{
       const update = row => {{
-        if (row.code === event.detail.code) row.listingObservation = event.detail.observation;
+        if (row.code === event.detail.code) window.ListingStock.applyIdentity(row,event.detail.observation);
         (row.children || []).forEach(update);
       }};
       for (const key of ['items','skuAds','campaignAds']) (DATA[key] || []).forEach(update);
