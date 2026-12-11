@@ -6239,7 +6239,7 @@ def render_dashboard(data):
       const first = items[0] && items[0].performance7d;
       const offlineNote = first?.source === 'offline_xlsx_observation'
         ? '<div class="metrics-float-note">XLSX: pedidos por anuncio observados no arquivo, conforme os estados exportados. Dias sem linhas nao comprovam ausencia de vendas na API. Nao e dado ao vivo nem cobertura certificada.</div>' : '';
-      const sameWindow = first && ['date_from', 'previous_to', 'current_from', 'date_to'].every(key => /^\d{{4}}-\d{{2}}-\d{{2}}$/.test(first[key] || '')) && items.every(item => item.performance7d &&
+      const sameWindow = first && ['date_from', 'previous_to', 'current_from', 'date_to'].every(key => /^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$/.test(first[key] || '')) && items.every(item => item.performance7d &&
         ['date_from', 'previous_to', 'current_from', 'date_to'].every(key => item.performance7d[key] === first[key]));
       function sumMetric(name, period) {{
         if (!sameWindow) return null;

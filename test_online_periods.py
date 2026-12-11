@@ -692,7 +692,7 @@ console.log(JSON.stringify({
         self.assertIn("Métricas 7d", html)
         self.assertIn("return performance7dInline(item)", html)
         self.assertIn("tipRow('Visitas', visits, priorVisits)", html)
-        self.assertIn("Conversão: <b>N/D</b>", html)
+        self.assertIn("conversion === null ? 'N/D'", html)
         self.assertIn("data-promo-load-scope", html)
         self.assertIn("Cada ação fica vinculada ao MLB", html)
         self.assertIn("Math.min(3, pending.length)", html)
