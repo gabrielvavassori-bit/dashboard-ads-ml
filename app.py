@@ -1311,6 +1311,9 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
         code = _normalize_mlb_code(raw.get("item_id") or raw.get("id"))
         if not code:
             continue
+        from listing_observation import display_identity
+        observation = (latest_payload.get('listing_observations') or {}).get(code, {})
+        raw = display_identity(raw, observation)
         sale = sales_by_item.get(code) if isinstance(sales_by_item.get(code), dict) else {}
         sale_sku = str(
             sale.get("sku") or sale.get("seller_sku") or sale.get("sellerSku") or ""
@@ -1412,7 +1415,8 @@ def _build_online_dashboard_data(client: str, advertiser_id: str = "", date_from
             "sku": str(raw.get("sku") or "").strip() or sale_sku,
             # Vendas são agregadas por MLB. Um SKU vindo apenas da última
             # venda é referência, não prova de atribuição das unidades a ele.
-            "skuIsReference": not bool(str(raw.get("sku") or "").strip()) and bool(sale_sku),
+            "skuIsReference": bool(raw.get('sku_is_reference')) or (not bool(str(raw.get("sku") or "").strip()) and bool(sale_sku)),
+            "listingObservation": observation,
             "legacyMultiSku": bool(raw.get("legacy_multi_sku")),
             "variationSkus": raw.get("variation_skus") if isinstance(raw.get("variation_skus"), list) else [],
             "priceStatus": price_status,
@@ -4112,6 +4116,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/inteligencia/order-financials":
                 self._get_intelligence_order_financials()
                 return
+            if path == '/online/listing-observation':
+                self._listing_observation_request()
+                return
             if path == "/online/item-daily":
                 demo_link, _demo_cookie = _current_demo_account(self)
                 if demo_link is not None:
@@ -4330,6 +4337,7 @@ class Handler(BaseHTTPRequestHandler):
                 _send_html(self, consolidated_dashboard.render(
                     links, selected_ids, period, projections, failures,
                     view=qs.get("view", ["hibrida"])[0], page=page,
+                    stock_csrf=_promotion_csrf_token(user, token),
                 ))
                 for account_id in delivered_account_ids:
                     db.record_user_usage(user["id"], "online", token, account_id)
@@ -4550,6 +4558,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if _block_offline_only_route(self, path):
                 return
+            if path == '/online/listing-observation':
+                self._listing_observation_request(refresh=True)
+                return
             if path in ("/api/promotions/preview", "/api/promotions/confirm"):
                 user, token = _current_user(self)
                 if not user:
@@ -4678,6 +4689,57 @@ class Handler(BaseHTTPRequestHandler):
             _send_html(self, templates.render_error_page(str(exc), tb), 500)
 
     # ----------- Handlers especificos -----------
+
+    def _listing_observation_request(self, refresh=False):
+        demo, _ = _current_demo_account(self)
+        user, token = _current_user(self)
+        if demo is not None or not user:
+            _send_json(self, {'ok':False,'error':'unauthorized'},401,private=True)
+            return
+        if beta_config.BETA_MODE and not _beta_access_allowed(user):
+            _send_json(self, {'ok':False,'error':'forbidden'},403,private=True)
+            return
+        if refresh and not _promotion_csrf_valid(self,user,token):
+            _send_json(self, {'ok':False,'error':'invalid_csrf'},403,private=True)
+            return
+        try:
+            if refresh:
+                if not 0 < int(self.headers.get('Content-Length','0')) <= 2048:
+                    raise ValueError('invalid_size')
+                values = _parse_json_body(self)
+            else:
+                query = parse_qs(urlparse(self.path).query,keep_blank_values=True)
+                if any(len(v)!=1 for v in query.values()):
+                    raise ValueError('ambiguous_parameters')
+                values = {k:v[0] for k,v in query.items()}
+            if not isinstance(values,dict) or set(values)-{'item_id','account_id'}:
+                raise ValueError('invalid_scope')
+            item_id = _exact_mlb(values.get('item_id'))
+            if not item_id:
+                raise ValueError('invalid_item')
+            if 'account_id' in values:
+                accounts={int(a['id']):a for a in db.list_active_ml_links_for_user(user['id'])}
+                link=accounts.get(int(values['account_id']))
+                if not link:
+                    _send_json(self,{'ok':False,'error':'forbidden'},403,private=True)
+                    return
+            else:
+                link,_,_ = _current_ml_account(user,token)
+            if not link or not link['client_id']:
+                raise ValueError('account_required')
+        except (ValueError,TypeError,KeyError):
+            _send_json(self,{'ok':False,'error':'invalid_parameters'},400,private=True)
+            return
+        params={'client_id':link['client_id'],'item_id':item_id}
+        endpoint='/internal/dash-ads/listing-observation'
+        payload=_post_dash_ads_json(endpoint,params) if refresh else _fetch_dash_ads_json(endpoint,params)
+        if (payload.get('ok') is True and (payload.get('client_id')!=link['client_id']
+                or payload.get('item_id')!=item_id or not isinstance(payload.get('observation'),dict))):
+            payload={'ok':False,'error':'observation_identity_mismatch','http_status':502}
+        # The browser never needs the internal account identifier.
+        payload=dict(payload)
+        payload.pop('client_id',None)
+        _send_json(self,payload,int(payload.get('http_status') or (200 if payload.get('ok') else 502)),private=True)
 
     def _reject_catalog_quote(self, error, status, unread_body_size=0):
         # Complete small rejected uploads before closing, avoiding resets while
