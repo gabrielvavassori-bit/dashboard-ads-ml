@@ -47,7 +47,7 @@ class ListingObservationTests(unittest.TestCase):
     def test_deployed_stock_renderer_keeps_zero_unknown_and_old_separate(self):
         source=Path('listing_stock.js').read_text(encoding='utf-8')
         script='const window={};\n'+source+r'''
-const now=Date.now(),o={stock:{observed_at:new Date(now).toISOString(),
+const now=Date.now();Date.now=()=>now;const o={stock:{observed_at:new Date(now).toISOString(),
 full:{quantity:0,status:'observed'},own:{quantity:12,status:'observed'},availability:'out_of_stock_reported'}};
 let text=window.ListingStock.describe(o,now).join('\n');
 if(!text.includes('localização: 0')||!text.includes('Próprio — localização: 12')||!text.includes('sem estoque informado para esta condição'))throw Error(text);
