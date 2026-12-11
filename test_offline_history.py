@@ -87,7 +87,7 @@ if(!performance7dInline(drop).includes('▼ 100%')) throw Error('meaningful drop
 const modal=dailyChartBlock(group);
 if(!modal.includes('Desempenho diario do produto — XLSX') || modal.includes('data-chart-metric="investment"')) throw Error('modal');
 '''
-        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, encoding='utf-8')
+        result = subprocess.run(['node', '-'], input=script, capture_output=True, text=True, encoding='utf-8')
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_revenue_breaks_only_its_own_day_and_keeps_other_line_segments(self):
