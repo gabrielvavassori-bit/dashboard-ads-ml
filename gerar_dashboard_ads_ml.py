@@ -2022,9 +2022,7 @@ def render_dashboard(data):
     .trend-down {{ color:#b42318; }}
     .trend-nd {{ color:#475467; }}
     .metrics-7d {{ min-width:190px; }}
-    .metrics-7d-scope {{ max-width:420px; overflow-wrap:anywhere; margin-top:6px; }}
-    .metrics-7d-scope summary {{ cursor:pointer; color:#2563eb; }}
-    .metrics-7d-scope .metrics-float-grid {{ display:grid; grid-template-columns:1fr auto auto auto auto; gap:4px 8px; overflow-x:auto; }}
+    .listing-offer-under-title {{ display:grid; gap:3px; margin-top:8px; max-width:260px; white-space:normal; overflow-wrap:anywhere; }}
     .metrics-7d[data-metrics-tip] {{ cursor:help; border-radius:5px; }}
     .metrics-7d[data-metrics-tip]:focus-visible {{ outline:2px solid #2563eb; outline-offset:3px; }}
     .metric-change {{ font-weight:700; white-space:nowrap; }}
@@ -5964,7 +5962,7 @@ def render_dashboard(data):
       return `<tr class="product-parent-row variation-parent-row">
         <td>${{productImageWithToggle(item, key, expanded, 'MLBU', 'mlbu')}}</td>
         <td><span class="code">${{safe(item.sku || '(sem SKU)')}}</span><div class="muted">Variação / produto</div></td>
-        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.parentId)}}</span>${{copyButton(item.parentId, 'MLBU')}}</div><div class="title">Resumo consolidado de ${{num(item.optionCount)}} condições</div></td>
+        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.parentId)}}</span>${{copyButton(item.parentId, 'MLBU')}}</div><div class="title">Resumo consolidado de ${{num(item.optionCount)}} condições</div>${{listingOfferUnderTitle(item,item.children || [])}}</td>
         <td>${{groupedAbcBadge('MLBU', accountGroupAbc.mlbu.get(String(item.detailId || '')))}}</td>
         <td class="text-cell">${{num(item.campaignCount)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div>${{campaignConfigInline(item)}}</td>
         <td class="text-cell">${{safe(item.parentId)}} · ${{num(item.optionCount)}} opcao(oes)<div class="muted">${{safe(item.catalogLabel)}}</div></td>
@@ -5979,7 +5977,7 @@ def render_dashboard(data):
       return `<tr class="product-parent-row family-parent-row">
         <td>${{productImageWithToggle(item, key, expanded, 'família', 'family')}}</td>
         <td><span class="code">${{safe(familyLabel)}}</span><div class="muted">Família do produto</div></td>
-        <td class="text-cell"><div class="copyline"><span class="code">${{safe(group.familyId)}}</span>${{copyButton(group.familyId, 'Família')}}</div><div class="title">Resumo de ${{num(variationCount)}} variação(ões) e ${{num(group.children.length)}} condição(ões)</div></td>
+        <td class="text-cell"><div class="copyline"><span class="code">${{safe(group.familyId)}}</span>${{copyButton(group.familyId, 'Família')}}</div><div class="title">Resumo de ${{num(variationCount)}} variação(ões) e ${{num(group.children.length)}} condição(ões)</div>${{listingOfferUnderTitle(item,group.children)}}</td>
         <td>${{groupedAbcBadge('FAMÍLIA', accountGroupAbc.family.get(String(group.familyId || '')))}}</td>
         <td class="text-cell">${{num(item.campaignCount)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div></td>
         <td class="text-cell">${{num(variationCount)}} MLBU(s)<div class="muted">${{num(group.children.length)}} MLB(s)</div></td>
@@ -5998,7 +5996,7 @@ def render_dashboard(data):
       return `<tr class="product-parent-row sku-parent-row">
         <td>${{productImageWithToggle(item, key, expanded, 'SKU', 'sku')}}</td>
         <td><span class="code">${{safe(item.sku)}}</span><div class="muted">SKU pai</div></td>
-        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.sku)}}</span>${{copyButton(item.sku,'SKU')}}</div><div class="title">Resumo consolidado de ${{num(children.length)}} registro(s)</div></td>
+        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.sku)}}</span>${{copyButton(item.sku,'SKU')}}</div><div class="title">Resumo consolidado de ${{num(children.length)}} registro(s)</div>${{listingOfferUnderTitle(item,children)}}</td>
         <td><span class="summary-chip">SKU PAI</span></td>
         <td class="text-cell">${{num(summary.campaignCount || 0)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div></td>
         <td class="text-cell">${{num(familyCount)}} família(s) · ${{num(variationCount)}} MLBU(s)<div class="muted">${{num(mlbCount)}} MLB(s)</div></td>
@@ -6213,6 +6211,13 @@ def render_dashboard(data):
         return summary + details;
       }}).join('');
     }}
+    function listingOfferUnderTitle(item, children = []) {{
+      const price = currentOfferPrice(item);
+      const stock = !IS_OFFLINE && window.ListingStock
+        ? (children.length > 1 ? ['Estoque por condição — consulte em Ver leitura']
+          : window.ListingStock.describe((children[0] || item).listingObservation).slice(0,2)) : [];
+      return `<div class="listing-offer-under-title"><b>Preço: ${{price ? brl(price) : 'N/D'}}</b>${{stock.map(line=>`<small class="muted">${{safe(line)}}</small>`).join('')}}</div>`;
+    }}
     function row(item, extraClass = '') {{
       const key = detailKey(item);
       detailItems.set(key, item);
@@ -6223,7 +6228,7 @@ def render_dashboard(data):
       return `<tr class="main-row ${{extraClass}}">
         <td>${{productImage(item)}}</td>
         <td><div class="copyline"><span class="code">${{safe(item.sku || '(sem SKU)')}}</span>${{copyButton(item.sku, 'SKU')}}</div><div class="muted">${{safe(skuScopeNote(item))}}</div>${{item.listingObservation?.identity?.status === 'last_known' ? `<small class="muted">Identificação última conhecida: ${{safe(item.listingObservation.identity.observed_at || 'data não informada')}}</small>` : ''}}<div class="muted">${{item.adCount ? item.adCount + ' anuncios' : ''}}</div>${{campaignMode ? '' : listingBadges(item)}}</td>
-        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.allCodes || item.code || '')}}</span>${{copyButton(item.allCodes || item.code, 'MLB')}}</div><div class="title">${{safe(campaignMode ? (item.topInvestmentLabel || item.title || '') : (item.title || ''))}}</div>${{IS_OFFLINE || campaignMode ? '' : window.ListingStock.describe(item.listingObservation).slice(0,2).map(line => `<small class="muted">${{safe(line)}}</small>`).join('<br>')}}</td>
+        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.allCodes || item.code || '')}}</span>${{copyButton(item.allCodes || item.code, 'MLB')}}</div><div class="title">${{safe(campaignMode ? (item.topInvestmentLabel || item.title || '') : (item.title || ''))}}</div>${{campaignMode ? '' : listingOfferUnderTitle(item)}}</td>
         <td><span class="${{abcClass(abcValue)}}">${{abcPrefix}} ${{abcValue || 'C'}}</span></td>
         <td class="text-cell">${{safe(item.campaign || item.adsCampaigns || 'Sem campanha')}}<div class="muted">${{safe(item.campaignStatus || '')}}</div>${{campaignMode ? '' : campaignConfigInline(item)}}</td>
         <td class="text-cell">${{safe(item.conditionLabel || 'Sem vinculo MLBU')}}<div class="muted">${{safe(item.catalogLabel || '')}}</div></td>
@@ -6308,7 +6313,7 @@ def render_dashboard(data):
         <span>Peças 7d: <b>${{units === null ? 'N/D' : formatted(units)}}</b>${{trend(units, priorUnits)}}</span>
         <span>Visitas: <b>${{visits === null ? 'N/D' : formatted(visits)}}</b>${{trend(visits, priorVisits)}}</span>
         <span>Conversão: <b>${{conversion === null ? 'N/D' : formatted(conversion) + '%'}}</b>${{trend(conversion, priorConversion, true)}}</span>
-        <small>${{period}} · dias encerrados<br>Independente do filtro geral</small><details class="metrics-7d-scope"><summary>Datas, condições e fonte</summary>${{tip}}</details></div>`;
+        <small>${{period}} · dias encerrados<br>Independente do filtro geral</small></div>`;
     }}
     let metricsFloat = null, metricsAnchor = null;
     function hideMetricsFloat() {{

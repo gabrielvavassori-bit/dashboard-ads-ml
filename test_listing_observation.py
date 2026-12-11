@@ -2,6 +2,7 @@ import copy
 import json
 import subprocess
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +14,34 @@ from listing_observation import display_identity
 
 
 class ListingObservationTests(unittest.TestCase):
+    def test_browser_places_offer_under_listing_without_expanding_metrics_row(self):
+        from playwright.sync_api import sync_playwright
+        payload=operational_tests.OperationalAvailabilityTests().payload()
+        with patch.object(app,'_fetch_dash_ads_json',return_value=payload):
+            data,error=app._build_online_dashboard_data('demo','7','2026-09-01','2026-09-02')
+        self.assertEqual(error,'')
+        data['items']=data['items'][:1]
+        item=data['items'][0]
+        item.update(title='Lona identificação confirmada',sku='SKU-ESTOQUE',familyId='',userProductId='',
+                    thumbnailUrl='https://test.example/photo.svg',listingObservation={'stock':{
+                        'observed_at':datetime.now(timezone.utc).isoformat(),
+                        'full':{'quantity':0,'status':'observed'},'own':{'quantity':12,'status':'observed'}}})
+        with sync_playwright() as playwright:
+            browser=playwright.chromium.launch(headless=True)
+            try:
+                page=browser.new_page(viewport={'width':1600,'height':1000})
+                page.route('https://test.example/**',lambda route:route.fulfill(content_type='image/svg+xml',body='<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="blue"/></svg>'))
+                page.set_content(render_dashboard(data))
+                page.locator('#search').fill('SKU-ESTOQUE')
+                offer=page.locator('.main-row td:nth-child(3) .listing-offer-under-title').first
+                self.assertIn('Preço:',offer.inner_text())
+                self.assertIn('Full — localização: 0',offer.inner_text())
+                self.assertIn('Próprio — localização: 12',offer.inner_text())
+                self.assertEqual(page.locator('.metrics-7d-scope').count(),0)
+                self.assertLess(page.locator('.main-row').first.bounding_box()['height'],500)
+            finally:
+                browser.close()
+
     def test_actual_payload_recovers_last_known_sku_without_changing_sales(self):
         payload=operational_tests.OperationalAvailabilityTests().payload()
         code=payload['ads']['items'][0]['item_id']
@@ -34,6 +63,8 @@ class ListingObservationTests(unittest.TestCase):
         self.assertIn('Lona azul',html)
         self.assertIn('Estoque por origem',html)
         self.assertIn('listing-stock-panel',html)
+        self.assertIn('listing-offer-under-title',html)
+        self.assertNotIn('<summary>Datas, condições e fonte</summary>',html)
 
     def test_stale_group_membership_never_replaces_current_identification(self):
         raw={'title':'Atual','sku':'A','family_id':'F1','cost':10}

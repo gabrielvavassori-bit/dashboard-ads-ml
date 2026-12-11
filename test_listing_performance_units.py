@@ -25,11 +25,13 @@ class ListingUnitsTests(unittest.TestCase):
         self.assertIn('▲ 2,4%', html)
         self.assertIn('Peças 7d: <b>147</b>', html)
         self.assertIn('▼ 11,4%', html)
-        self.assertIn('<details', html)
+        self.assertNotIn('metrics-7d-scope', html)
+        self.assertNotIn('<summary>Datas, condições e fonte</summary>', html)
         self.assertIn('04/12/2026 a 10/12/2026', html)
         self.assertIn('Independente do filtro geral', html)
-        self.assertIn('1 condição(ões)', html)
-        self.assertIn('MLBU1', html)
+        from urllib.parse import unquote
+        self.assertIn('1 condição(ões)', unquote(html))
+        self.assertIn('MLBU1', unquote(html))
 
     def test_four_conditions_dedupe_and_legacy_units_never_become_orders(self):
         rows = [self.item('A',78,96,78,96), self.item('B',6,2,6,2),
@@ -54,4 +56,5 @@ class ListingUnitsTests(unittest.TestCase):
         row = self.item('<img src=x onerror=alert(1)>')
         html = self.render_metrics(row)
         self.assertNotIn('<img src=x', html)
-        self.assertIn('&lt;img', html)
+        from urllib.parse import unquote
+        self.assertIn('&lt;img', unquote(html))
