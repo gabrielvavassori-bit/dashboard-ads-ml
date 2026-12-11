@@ -23,4 +23,11 @@ Implementar para todas as contas existentes e futuras a recuperação da identif
 
 ## Publicação e prova
 
+### Ajuste aprovado pelo usuário em 11/12
+
+- A publicação desta correção tem prioridade sobre o SERP; o usuário autorizou interromper a execução atual no deploy, preservando dados e sem marcar trabalhos interrompidos como concluídos.
+- Remover o expansor de datas/condições/fonte da linha de métricas. Manter datas resumidas e evidência acessível por foco/clique sem alterar a altura da linha.
+- Exibir preço e estoque abaixo da identificação do anúncio, inclusive no consolidado. Não somar estoques de condições distintas.
+- Pausa registrada especificamente por chamada de devolução não é prova de negativa do endpoint de estoque. Manter a pausa de devoluções intacta e o orçamento independente de estoque; pausa compartilhada sem escopo conhecido continua bloqueando. A primeira negativa real do estoque para imediatamente e persiste sua pausa.
+
 Executar antirregressão, suite completa e CI; revisão Standards/Spec e correções antes de merge. Confirmar janela sem execução do SERP/coleta antes de publicar o agente. Validar SHA ativo, fonte autenticada e apresentação publicada; ausência de sessão de navegador continua pendência visual separada. Não declarar classeE/governança runtime sem evidência adequada.
