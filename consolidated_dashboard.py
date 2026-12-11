@@ -15,7 +15,7 @@ ITEM_FIELDS = ("code", "sku", "skuIsReference", "salesRowPrimary", "globalProduc
                "totalRevenue", "units", "orders", "investment", "adsRevenue",
                "visits", "visitsCoverageComplete", "impressions", "clicks", "thumbnailUrl",
                "lastSaleDate", "lastSalePrice", "currentPrice", "avgSalePrice",
-               "priceStatus", "performance7d")
+               "priceStatus", "performance7d", "listingObservation")
 
 
 def _project_item(row, period, certified):
@@ -389,6 +389,7 @@ def build_identity_tree(items):
                                 if leaf["totalRevenue"] is not None and leaf["units"] else None)
         leaf["priceStatus"] = item.get("priceStatus") or ""
         leaf["performance7d"] = item.get("performance7d") if isinstance(item.get("performance7d"), dict) else {}
+        leaf['listingObservation'] = item.get('listingObservation') or {}
         for campaign_id, campaign_data in item["_campaign_data"].items():
             if not campaign_id:
                 continue
@@ -455,7 +456,7 @@ def build_identity_tree(items):
     return sorted(roots, key=lambda root: -(root.get("totalRevenue") or 0))
 
 
-def render(accounts, selected_ids, period, projections, failures, view="hibrida", page=1):
+def render(accounts, selected_ids, period, projections, failures, view="hibrida", page=1, stock_csrf=None):
     """Independent page: no writes, promotions, or cross-account API calls."""
     from templates import _layout
 
@@ -651,6 +652,12 @@ def render(accounts, selected_ids, period, projections, failures, view="hibrida"
       var detailRequestId=0;
       async function openDetail(g){
         var requestId=++detailRequestId;
+        var stockPanel=document.getElementById('listing-stock-panel');
+        if(!stockPanel){stockPanel=document.createElement('section');stockPanel.id='listing-stock-panel';document.querySelector('.detail-content').prepend(stockPanel)}
+        var stockTargets=[];
+        function stockLeaves(node){if(node.level==='mlb')stockTargets.push({code:node.code,accountId:node.account_id,observation:node.listingObservation});else (node.children||[]).forEach(stockLeaves)}
+        stockLeaves(g);
+        if(window.ListingStock)window.ListingStock.render(stockPanel,stockTargets,window.listingStockCsrf);
         backdrop.hidden=false;document.getElementById('detail-title').textContent=g.title;
         document.getElementById('detail-account').textContent=g.sources.map(function(s){return s.account+' · '+s.codes.join(', ')}).join(' | ');
         var status=document.getElementById('detail-status'),chart=document.getElementById('detail-chart'),summary=document.getElementById('detail-summary'),tabs=document.getElementById('detail-chart-modes'),tip=document.getElementById('detail-tooltip');
@@ -740,7 +747,7 @@ def render(accounts, selected_ids, period, projections, failures, view="hibrida"
         [['Atual',current],['Médio',money(node.avgSalePrice)],['Último',money(node.lastSalePrice)]].forEach(function(pair){var line=document.createElement('div');line.textContent=pair[0]+': '+pair[1];td.appendChild(line)});tr.appendChild(td)}
       function appendRow(node,path,depth,fragment){var tr=document.createElement('tr'),td=document.createElement('td'),wrap=document.createElement('div');tr.className='hierarchy-row level-'+node.level;wrap.className='product-name';wrap.style.paddingLeft=(depth*16)+'px';
         if(node.children.length){var toggle=document.createElement('button'),isOpen=expanded.has(path);toggle.type='button';toggle.className='hierarchy-toggle';toggle.textContent=isOpen?'−':'+';toggle.setAttribute('aria-label',(isOpen?'Ocultar':'Mostrar')+' níveis de '+node.title);toggle.setAttribute('aria-expanded',String(isOpen));toggle.onclick=function(){if(expanded.has(path))expanded.delete(path);else expanded.add(path);draw()};wrap.appendChild(toggle)}
-        makePhoto(node,wrap);var label=document.createElement('span'),title=document.createElement('b');title.textContent=node.title;label.appendChild(title);var level=document.createElement('small');level.textContent=({global:'Produto entre contas',account:'Conta',family:'Família',mlbu:'Variação/MLBU',mlb:'Anúncio MLB',campaign:'Campanha'})[node.level];label.appendChild(level);wrap.appendChild(label);td.appendChild(wrap);tr.appendChild(td);
+        makePhoto(node,wrap);var label=document.createElement('span'),title=document.createElement('b');title.textContent=node.title;label.appendChild(title);var level=document.createElement('small');level.textContent=({global:'Produto entre contas',account:'Conta',family:'Família',mlbu:'Variação/MLBU',mlb:'Anúncio MLB',campaign:'Campanha'})[node.level];label.appendChild(level);if(node.level==='mlb'&&window.ListingStock)window.ListingStock.describe(node.listingObservation).slice(0,2).forEach(function(text){var line=document.createElement('small');line.textContent=text;label.appendChild(line)});wrap.appendChild(label);td.appendChild(wrap);tr.appendChild(td);
         cell(tr,node.level==='global'?node.accountCount+' conta(s)':node.account);cell(tr,node.level==='global'&&node.confidence==='last_sale_reference'?'SKU de referência — associação provisória':node.level==='global'&&node.confidence==='sku_text_unverified'?'SKU declarado — vínculo não comprovado':node.code||node.sku||node.key);
         priceCell(tr,node);cell(tr,formatLastSale(node.lastSaleDate));cell(tr,money(node.totalRevenue));cell(tr,fmt(node.orders));cell(tr,fmt(node.units));cell(tr,money(node.investment));cell(tr,money(node.adsRevenue));var roas=ratio(node.adsRevenue,node.investment);cell(tr,roas==null?'N/D':roas.toLocaleString('pt-BR',{maximumFractionDigits:2})+'x');cell(tr,pct(ratio(node.investment,node.totalRevenue)));cell(tr,pct(ratio(node.investment,node.adsRevenue)));cell(tr,node.visitsKnown?fmt(node.visits):'N/D');performanceCell(tr,node);
         var detail=document.createElement('td');detail.appendChild(detailButton(node));tr.appendChild(detail);fragment.appendChild(tr);
@@ -749,6 +756,7 @@ def render(accounts, selected_ids, period, projections, failures, view="hibrida"
         var fragment=document.createDocumentFragment();all.slice((page-1)*100,page*100).forEach(function(node,index){appendRow(node,index+':'+node.key,0,fragment)});body.appendChild(fragment);
         count.textContent='Página '+page+' de '+pages+' · '+all.length+' agrupamentos em '+mode+', ordenados por receita.';pager.textContent='';if(page>1){var prev=document.createElement('button');prev.type='button';prev.textContent='Anterior';prev.onclick=function(){page--;draw()};pager.appendChild(prev)}if(page<pages){var next=document.createElement('button');next.type='button';next.textContent='Próxima';next.onclick=function(){page++;draw()};pager.appendChild(next)}
         Array.from(modes.querySelectorAll('a')).forEach(function(a){a.classList.toggle('active',a.dataset.view===mode)})}
+      document.addEventListener('listing-observation-updated',function(event){function update(node){if(node.level==='mlb'&&node.code===event.detail.code&&node.account_id===event.detail.accountId)node.listingObservation=event.detail.observation;(node.children||[]).forEach(update)}roots.forEach(update);draw()});
       modes.addEventListener('click',function(e){var a=e.target.closest('a[data-view]');if(!a)return;e.preventDefault();mode=a.dataset.view;page=1;draw()});search.addEventListener('input',function(){page=1;draw()});draw();
     })();</script>'''
     comparison_script = ''
@@ -800,4 +808,6 @@ def render(accounts, selected_ids, period, projections, failures, view="hibrida"
     if paired and overall_complete:
         from certified_comparison_ui import consolidated_watch
         watch = consolidated_watch(paired, period["mode"])
-    return _layout("Visão consolidada", body + warning + cards + reconciliation + chart + table + script + comparison_script + watch, css)
+    from listing_observation import stock_script
+    stock_config = '<script>window.listingStockCsrf='+json.dumps(stock_csrf).replace('<','\\u003c')+';</script>'
+    return _layout("Visão consolidada", body + warning + cards + reconciliation + chart + table + stock_config + stock_script() + script + comparison_script + watch, css)
