@@ -2019,6 +2019,9 @@ def render_dashboard(data):
     .trend-down {{ color:#b42318; }}
     .trend-nd {{ color:#475467; }}
     .metrics-7d {{ min-width:190px; }}
+    .metrics-7d-scope {{ max-width:420px; overflow-wrap:anywhere; margin-top:6px; }}
+    .metrics-7d-scope summary {{ cursor:pointer; color:#2563eb; }}
+    .metrics-7d-scope .metrics-float-grid {{ display:grid; grid-template-columns:1fr auto auto auto auto; gap:4px 8px; overflow-x:auto; }}
     .metrics-7d[data-metrics-tip] {{ cursor:help; border-radius:5px; }}
     .metrics-7d[data-metrics-tip]:focus-visible {{ outline:2px solid #2563eb; outline-offset:3px; }}
     .metric-change {{ font-weight:700; white-space:nowrap; }}
@@ -3789,46 +3792,7 @@ def render_dashboard(data):
       return [...byDate.entries()].map(([date, values]) => ({{date, ...values}})).sort((a, b) => a.date.localeCompare(b.date));
     }}
     function salesTrendInline(item) {{
-      const byCode = new Map();
-      function visit(source) {{
-        if (source.children && source.children.length) source.children.forEach(visit);
-        else if (source.code && !byCode.has(source.code)) byCode.set(source.code, source.performance7d || {{}});
-      }}
-      visit(item);
-      const sources = [...byCode.values()];
-      const window = sources[0] || {{}};
-      const sameWindow = sources.length > 0 && sources.every(p => p.date_from === window.date_from && p.date_to === window.date_to);
-      function metric(name) {{
-        if (!sameWindow || !sources.every(p => p[name]?.complete === true && Number.isFinite(p[name].previous) && Number.isFinite(p[name].current))) return null;
-        return sources.reduce((sum, p) => ({{previous:sum.previous+p[name].previous, current:sum.current+p[name].current}}), {{previous:0,current:0}});
-      }}
-      const sales = metric('sales'), visits = metric('visits');
-      const fmt = n => n.toLocaleString('pt-BR', {{maximumFractionDigits:1}});
-      function line(label, values) {{
-        if (!values) return `<div>${{label}}: <b>N/D</b> <span class="muted">(histórico incompleto)</span></div>`;
-        const delta = values.previous > 0 ? (values.current / values.previous - 1) * 100 : null;
-        const change = delta === null ? (values.current > 0 ? 'sem base anterior' : 'estável') : `${{delta > 0 ? '▲' : delta < 0 ? '▼' : '—'}} ${{fmt(Math.abs(delta))}}%`;
-        return `<div>${{label}}: <b>${{fmt(values.current)}}</b> <span class="metric-change ${{values.current > values.previous ? 'trend-up' : values.current < values.previous ? 'trend-down' : 'muted'}}">${{change}}</span></div>`;
-      }}
-      let cvr = 'Conversão: <b>N/D</b>';
-      if (sales && visits && visits.current > 0) {{
-        const current = sales.current / visits.current * 100;
-        const previous = visits.previous > 0 ? sales.previous / visits.previous * 100 : null;
-        const delta = previous === null ? null : current - previous;
-        cvr = `Conversão: <b>${{fmt(current)}}%</b> <span class="metric-change ${{delta > 0 ? 'trend-up' : delta < 0 ? 'trend-down' : 'muted'}}">${{delta === null ? '(sem base anterior)' : `${{delta > 0 ? '▲' : delta < 0 ? '▼' : '—'}} ${{fmt(Math.abs(delta))}} pp`}}</span>`;
-      }}
-      const period = window.date_from && window.date_to ? `${{window.current_from}} a ${{window.date_to}} vs ${{window.date_from}} a ${{window.previous_to}}` : '14 dias encerrados necessários';
-      const detail = `${{period}}. Vendas = pedidos; conversão = pedidos / visitas do anúncio. ${{sales ? `Vendas anteriores: ${{fmt(sales.previous)}}. ` : ''}}${{visits ? `Visitas anteriores: ${{fmt(visits.previous)}}.` : ''}}`;
-      const dateLabel = value => /^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$/.test(value || '') ? value.split('-').reverse().join('/') : 'N/D';
-      function tipRow(label, values, percent=false) {{
-        const previous = values && values.previous !== null ? fmt(values.previous) + (percent ? '%' : '') : 'N/D';
-        const delta = !values || values.previous === null ? null : percent ? values.current-values.previous : values.previous > 0 ? (values.current/values.previous-1)*100 : values.current === 0 ? 0 : null;
-        const change = delta === null ? 'N/D' : `${{delta > 0 ? '▲' : delta < 0 ? '▼' : '—'}} ${{fmt(Math.abs(delta))}}${{percent ? ' pp' : '%'}}`;
-        return `<span>${{label}}</span><b>${{previous}}</b><span class="metric-change ${{delta > 0 ? 'trend-up' : delta < 0 ? 'trend-down' : 'muted'}}">${{change}}</span>`;
-      }}
-      const conversion = sales && visits && visits.current > 0 ? {{current:sales.current/visits.current*100, previous:visits.previous > 0 ? sales.previous/visits.previous*100 : null}} : null;
-      const tip = `<strong>Em comparação ao período anterior:</strong><div class="metrics-float-period">Atual: ${{dateLabel(window.current_from)}} a ${{dateLabel(window.date_to)}}<br>Anterior: ${{dateLabel(window.date_from)}} a ${{dateLabel(window.previous_to)}}</div><div class="metrics-float-grid"><span></span><span class="muted">Anterior</span><span class="muted">Variação</span>${{tipRow('Visitas',visits)}}${{tipRow('Vendas',sales)}}${{tipRow('Conversão',conversion,true)}}</div><div class="metrics-float-note">Vendas = pedidos. Conversão = pedidos ÷ visitas do anúncio. N/D indica histórico incompleto ou ausência de base para comparação.</div>`;
-      return `<div class="metrics-7d" tabindex="0" aria-label="Comparação de desempenho dos últimos 7 dias" data-metrics-tip="${{encodeURIComponent(tip)}}">${{line('Vendas 7d', sales)}}${{line('Visitas', visits)}}<div>${{cvr}}</div></div>`;
+      return performance7dInline(item);
     }}
     function chartLongDate(value) {{
       const parsed = new Date(`${{value}}T12:00:00`);
@@ -6275,16 +6239,18 @@ def render_dashboard(data):
       const first = items[0] && items[0].performance7d;
       const offlineNote = first?.source === 'offline_xlsx_observation'
         ? '<div class="metrics-float-note">XLSX: pedidos por anuncio observados no arquivo, conforme os estados exportados. Dias sem linhas nao comprovam ausencia de vendas na API. Nao e dado ao vivo nem cobertura certificada.</div>' : '';
-      const sameWindow = first && items.every(item => item.performance7d &&
+      const sameWindow = first && ['date_from', 'previous_to', 'current_from', 'date_to'].every(key => /^\d{{4}}-\d{{2}}-\d{{2}}$/.test(first[key] || '')) && items.every(item => item.performance7d &&
         ['date_from', 'previous_to', 'current_from', 'date_to'].every(key => item.performance7d[key] === first[key]));
       function sumMetric(name, period) {{
         if (!sameWindow) return null;
         const values = items.map(item => item.performance7d[name]);
-        if (values.some(value => !value || value.complete !== true || !Number.isFinite(value[period]))) return null;
+        if (values.some(value => !value || value.complete !== true || !Number.isFinite(value[period]) || value[period] < 0)) return null;
         return values.reduce((sum, value) => sum + value[period], 0);
       }}
       const sales = sumMetric('sales', 'current');
       const priorSales = sumMetric('sales', 'previous');
+      const units = sumMetric('units', 'current');
+      const priorUnits = sumMetric('units', 'previous');
       const visits = sumMetric('visits', 'current');
       const priorVisits = sumMetric('visits', 'previous');
       const formatted = value => value.toLocaleString('pt-BR', {{maximumFractionDigits:1}});
@@ -6306,15 +6272,23 @@ def render_dashboard(data):
         const suffix = points ? '%' : '';
         return `<span>${{label}}</span><span>${{previous === null ? 'N/D' : formatted(previous) + suffix}}</span><b>${{current === null ? 'N/D' : formatted(current) + suffix}}</b><span class="${{difference < 0 ? 'down' : difference > 0 ? 'up' : ''}}">${{difference === null ? 'N/D' : signed(difference) + (points ? ' pp' : '')}}</span><span class="${{variation < 0 ? 'down' : variation > 0 ? 'up' : ''}}">${{variation === null ? 'N/D' : signed(variation) + (points ? ' pp' : '%')}}</span>`;
       }}
-      if (IS_OFFLINE) {{
+      if (typeof IS_OFFLINE !== 'undefined' && IS_OFFLINE) {{
         if (sales === null || (sales === 0 && !priorSales)) return '';
         const offlineTip = `<strong>Vendas por anúncio no arquivo</strong><div class="metrics-float-period">Atual: ${{dateLabel(first?.current_from)}} a ${{dateLabel(first?.date_to)}}<br>Anterior: ${{dateLabel(first?.date_from)}} a ${{dateLabel(first?.previous_to)}}</div><div class="metrics-float-note">Dias sem linhas no XLSX não comprovam ausência de vendas na conta.</div>`;
         return `<div class="metrics-7d" tabindex="0" aria-label="Comparação de vendas dos últimos 7 dias" data-metrics-tip="${{encodeURIComponent(offlineTip)}}"><span>Vendas 7d: <b>${{formatted(sales)}}</b>${{trend(sales, priorSales)}}</span></div>`;
       }}
-      const tip = `<strong>Em comparação ao período anterior:</strong><div class="metrics-float-period">Atual: ${{dateLabel(first?.current_from)}} a ${{dateLabel(first?.date_to)}}<br>Anterior: ${{dateLabel(first?.date_from)}} a ${{dateLabel(first?.previous_to)}}</div><div class="metrics-float-grid"><span></span><span class="muted">Anterior</span><span class="muted">Atual</span><span class="muted">Diferença</span><span class="muted">Variação</span>${{tipRow('Visitas', visits, priorVisits)}}${{tipRow('Vendas', sales, priorSales)}}${{tipRow('Conversão', conversion, priorConversion, true)}}</div><div class="metrics-float-note">Vendas = pedidos. Conversão = pedidos ÷ visitas. A diferença da conversão é em pontos percentuais. N/D indica histórico incompleto ou ausência de base para comparação.</div>`;
-      return `<div class="metrics-7d" tabindex="0" aria-label="Comparação de desempenho dos últimos 7 dias" data-metrics-tip="${{encodeURIComponent(offlineNote + tip)}}"><span>Vendas 7d${{offlineNote ? ' (XLSX)' : ''}}: <b>${{sales === null ? 'N/D' : formatted(sales)}}</b>${{trend(sales, priorSales)}}</span>
+      const escape = value => String(value ?? '').replace(/[&<>"']/g, ch => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[ch]));
+      const codes = items.map(item => escape(item.code)).join(', ');
+      const groups = [...new Set(items.flatMap(item => [item.familyId, item.userProductId, item.parentId]).filter(Boolean))].map(escape).join(', ');
+      const updated = items.map(item => item.performance7d?.units?.observed_at || item.performance7d?.sales?.observed_at).filter(Boolean).sort();
+      const period = sameWindow ? `${{dateLabel(first?.current_from)}} a ${{dateLabel(first?.date_to)}}` : 'N/D — janelas incompatíveis';
+      const context = `<div class="metrics-float-note">Atual: ${{period}}. Anterior: ${{dateLabel(first?.date_from)}} a ${{dateLabel(first?.previous_to)}}. 7 dias encerrados; America/Sao_Paulo. Independente do filtro geral.</div><div class="metrics-float-note">${{items.length}} condição(ões) de venda — MLB: ${{codes}}${{groups ? '; Família/MLBU atual: ' + groups : ''}}. Fonte: cache diário persistido; não é leitura ao vivo. Última observação: ${{escape(updated[updated.length - 1] || 'não informada')}}. Pertencimento histórico não comprovado pelos metadados atuais.</div>`;
+      const tip = `<strong>Em comparação ao período anterior:</strong><div class="metrics-float-grid"><span></span><span class="muted">Anterior</span><span class="muted">Atual</span><span class="muted">Diferença</span><span class="muted">Variação</span>${{tipRow('Pedidos', sales, priorSales)}}${{tipRow('Peças', units, priorUnits)}}${{tipRow('Visitas', visits, priorVisits)}}${{tipRow('Conversão', conversion, priorConversion, true)}}</div>${{context}}<div class="metrics-float-note">Pedidos não são peças. Soma por MLB não é total de pedidos únicos da conta. Conversão = pedidos ÷ visitas, não visitantes únicos. Variação da conversão em pontos percentuais. N/D indica fonte ou histórico incompleto. Comparação com o Mercado Livre não reconciliada quando identidade, datas ou métrica diferirem.</div>`;
+      return `<div class="metrics-7d" tabindex="0" aria-label="Comparação de desempenho dos últimos 7 dias" data-metrics-tip="${{encodeURIComponent(tip)}}"><span>Pedidos 7d: <b>${{sales === null ? 'N/D' : formatted(sales)}}</b>${{trend(sales, priorSales)}}</span>
+        <span>Peças 7d: <b>${{units === null ? 'N/D' : formatted(units)}}</b>${{trend(units, priorUnits)}}</span>
         <span>Visitas: <b>${{visits === null ? 'N/D' : formatted(visits)}}</b>${{trend(visits, priorVisits)}}</span>
-        <span>Conversão: <b>${{conversion === null ? 'N/D' : formatted(conversion) + '%'}}</b>${{trend(conversion, priorConversion, true)}}</span></div>`;
+        <span>Conversão: <b>${{conversion === null ? 'N/D' : formatted(conversion) + '%'}}</b>${{trend(conversion, priorConversion, true)}}</span>
+        <small>${{period}} · dias encerrados<br>Independente do filtro geral</small><details class="metrics-7d-scope"><summary>Datas, condições e fonte</summary>${{tip}}</details></div>`;
     }}
     let metricsFloat = null, metricsAnchor = null;
     function hideMetricsFloat() {{

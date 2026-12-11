@@ -34,6 +34,7 @@ jobs:
           test_antiregression_hook.AntiregressionStopHookTests
           test_offline_import.py
           test_offline_history.py
+          test_listing_performance_units.py
       - name: REGRESSION-001 Catalog Full financial preflight
         env:
           RODAR_SCHEDULER: "0"

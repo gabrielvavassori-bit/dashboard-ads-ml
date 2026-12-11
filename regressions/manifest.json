@@ -3,6 +3,17 @@
   "canonical_catalog": "https://github.com/gabrielvavassori-bit/marketplace-governance/blob/master/knowledge/regression_catalog.json",
   "regressions": [
     {
+      "id": "REGRESSION-106",
+      "title": "Metricas 7d distinguem pedidos, pecas, identidade e janela",
+      "severity": "ALTA",
+      "components": ["listing_performance_units", "listing_performance_7d"],
+      "domains": ["sales_performance", "listing_identity"],
+      "tags": ["closed_days", "no_false_zero", "units_vs_orders", "read_only"],
+      "file_globs": ["app.py", "gerar_dashboard_ads_ml.py", "test_listing_performance_units.py", "test_main_performance_7d.py"],
+      "invariant": "Pedidos e pecas tem valores e variacoes separados. O campo sales legado permanece pedidos. Apenas MLBs unicos da mesma janela contribuem, metrica incompleta permanece N/D; fonte, datas e condicoes ficam acessiveis sem hover. Detalhe e tabela usam o mesmo renderer. Nao inferir equivalencia ao ML por mesmo SKU ou duas pecas de diferenca.",
+      "protections": [{"command": ["{python}", "-m", "unittest", "-v", "test_listing_performance_units", "test_main_performance_7d", "test_performance_7d"], "blocking": true}]
+    },
+    {
       "id": "REGRESSION-104",
       "title": "Virada diaria preserva dupla certificada e avanco atomico",
       "severity": "CRITICA",
