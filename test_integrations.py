@@ -996,6 +996,48 @@ class HTTPRouteTests(unittest.TestCase):
         token = auth.create_admin_session("admin@example.com")
         return f"{auth.ADMIN_COOKIE}={token}"
 
+    def test_listing_stock_http_is_account_scoped_and_requires_csrf(self):
+        user_id,cookie=self._login_cookie('stock-reader@example.com')
+        account_id=db.upsert_user_ml_link(user_id,client_id='stock-demo',seller_id='42',slot_number=1,admin_granted=True)
+        session_token=cookie.split('=',1)[1]
+        csrf=app._promotion_csrf_token(db.get_user_by_id(user_id),session_token)
+        class Agent(BaseHTTPRequestHandler):
+            wrong=False
+            def do_GET(self):
+                self.reply({k:v[0] for k,v in parse_qs(urlparse(self.path).query).items()})
+            def do_POST(self):
+                self.reply(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            def reply(self,values):
+                payload={'ok':True,'client_id':'foreign' if self.wrong else values['client_id'],
+                         'item_id':values['item_id'],'observation':{'stock':{'full':{'quantity':0,'status':'observed'},'own':{'quantity':12,'status':'observed'}}}}
+                raw=json.dumps(payload).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+            def log_message(self,*args):pass
+        agent=ThreadingHTTPServer(('127.0.0.1',0),Agent)
+        thread=threading.Thread(target=agent.serve_forever,daemon=True);thread.start()
+        try:
+            with patch.object(app,'AGENTE_ML_BASE_URL',f'http://127.0.0.1:{agent.server_port}'):
+                query=urlencode({'item_id':'MLB1','account_id':account_id})
+                with urlopen(Request(self.base_url+'/online/listing-observation?'+query,headers={'Cookie':cookie}),timeout=8) as response:
+                    result=json.load(response)
+                self.assertNotIn('client_id',result)
+                self.assertEqual(result['observation']['stock']['full']['quantity'],0)
+                self.assertEqual(result['observation']['stock']['own']['quantity'],12)
+                for body,extra,status in (({'item_id':'MLB1'}, {},403),
+                                          ({'item_id':'MLB1','account_id':999999},{'X-Promotion-CSRF':csrf},403),
+                                          ({'item_id':'MLB1','client_id':'foreign'},{'X-Promotion-CSRF':csrf},400)):
+                    req=Request(self.base_url+'/online/listing-observation',data=json.dumps(body).encode(),headers={'Cookie':cookie,'Content-Type':'application/json',**extra})
+                    with self.assertRaises(HTTPError) as raised:urlopen(req,timeout=8)
+                    self.assertEqual(raised.exception.code,status)
+                    raised.exception.close()
+                req=Request(self.base_url+'/online/listing-observation',data=b'{"item_id":"MLB1"}',headers={'Cookie':cookie,'Content-Type':'application/json','X-Promotion-CSRF':csrf})
+                with urlopen(req,timeout=8) as response:self.assertTrue(json.load(response)['ok'])
+                Agent.wrong=True
+                with self.assertRaises(HTTPError) as raised:urlopen(Request(self.base_url+'/online/listing-observation?'+query,headers={'Cookie':cookie}),timeout=8)
+                self.assertEqual(raised.exception.code,502)
+                raised.exception.close()
+        finally:
+            agent.shutdown();agent.server_close();thread.join(timeout=3)
+
     def _no_redirect_opener(self):
         class NoRedirect(HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):

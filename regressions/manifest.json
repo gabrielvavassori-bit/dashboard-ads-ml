@@ -3,6 +3,51 @@
   "canonical_catalog": "https://github.com/gabrielvavassori-bit/marketplace-governance/blob/master/knowledge/regression_catalog.json",
   "regressions": [
     {
+      "id": "REGRESSION-107",
+      "title": "Identificacao conhecida e estoque por origem sem falso zero",
+      "severity": "CRITICA",
+      "components": [
+        "listing_identity",
+        "listing_stock",
+        "dash_ads_operational"
+      ],
+      "domains": [
+        "listing_identity",
+        "inventory",
+        "account_isolation"
+      ],
+      "tags": [
+        "full",
+        "own_stock",
+        "no_false_zero",
+        "read_only",
+        "csrf",
+        "rate_limit"
+      ],
+      "file_globs": [
+        "app.py",
+        "gerar_dashboard_ads_ml.py",
+        "consolidated_dashboard.py",
+        "listing_observation.py",
+        "listing_stock.js",
+        "test_listing_observation.py"
+      ],
+      "invariant": "GET nao consulta ML nem grava; fatos e recibos financeiros selados permanecem intactos. Full e proprio independentes, sem soma de pools compartilhados. Zero exige quantidade oficial nao negativa explicita. 403/429 param e pausam; cache vencido e origem ausente ficam N/D; todos os clientes usam o mesmo contrato e token guardiao.",
+      "protections": [
+        {
+          "command": [
+            "{python}",
+            "-m",
+            "unittest",
+            "test_listing_observation",
+            "test_integrations.HTTPRouteTests.test_listing_stock_http_is_account_scoped_and_requires_csrf",
+            "test_demo_privacy"
+          ],
+          "blocking": true
+        }
+      ]
+    },
+    {
       "id": "REGRESSION-106",
       "title": "Metricas 7d distinguem pedidos, pecas, identidade e janela",
       "severity": "ALTA",

@@ -8,6 +8,7 @@ import math
 from datetime import datetime
 import unicodedata
 import xml.etree.ElementTree as ET
+from listing_observation import stock_script
 
 
 BASE_DIR = pathlib.Path.cwd()
@@ -1532,6 +1533,8 @@ def anonymize_dashboard_data(data):
     }
 
     def scrub(value, key=""):
+        if key == 'listingObservation':
+            return {}
         if isinstance(value, dict):
             return {child_key: scrub(child_value, child_key) for child_key, child_value in value.items()}
         if isinstance(value, list):
@@ -1959,9 +1962,7 @@ def render_dashboard(data):
     .trend-down {{ color:#b42318; }}
     .trend-nd {{ color:#475467; }}
     .metrics-7d {{ min-width:190px; }}
-    .metrics-7d-scope {{ max-width:420px; overflow-wrap:anywhere; margin-top:6px; }}
-    .metrics-7d-scope summary {{ cursor:pointer; color:#2563eb; }}
-    .metrics-7d-scope .metrics-float-grid {{ display:grid; grid-template-columns:1fr auto auto auto auto; gap:4px 8px; overflow-x:auto; }}
+    .listing-offer-under-title {{ display:grid; gap:3px; margin-top:8px; max-width:260px; white-space:normal; overflow-wrap:anywhere; }}
     .metrics-7d[data-metrics-tip] {{ cursor:help; border-radius:5px; }}
     .metrics-7d[data-metrics-tip]:focus-visible {{ outline:2px solid #2563eb; outline-offset:3px; }}
     .metric-change {{ font-weight:700; white-space:nowrap; }}
@@ -2539,6 +2540,7 @@ def render_dashboard(data):
     <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M19.11 17.21c-.26-.13-1.54-.76-1.78-.85-.24-.09-.41-.13-.59.13-.17.26-.67.85-.82 1.02-.15.17-.3.2-.56.07-.26-.13-1.09-.4-2.08-1.28-.77-.68-1.29-1.53-1.44-1.79-.15-.26-.02-.4.11-.53.12-.12.26-.3.39-.46.13-.15.17-.26.26-.43.09-.17.04-.33-.02-.46-.07-.13-.59-1.41-.8-1.93-.21-.51-.43-.44-.59-.45h-.5c-.17 0-.46.07-.7.33-.24.26-.91.89-.91 2.17s.93 2.52 1.06 2.69c.13.17 1.83 2.8 4.44 3.93.62.27 1.1.43 1.48.55.62.2 1.19.17 1.64.1.5-.07 1.54-.63 1.76-1.24.22-.61.22-1.13.15-1.24-.06-.12-.23-.18-.49-.31zM16.04 3.2A12.73 12.73 0 0 0 5.2 22.6L3.4 29.2l6.76-1.77a12.72 12.72 0 1 0 5.88-24.23zm0 22.88c-2.03 0-4.02-.55-5.75-1.59l-.41-.24-4.01 1.05 1.07-3.91-.27-.4a10.16 10.16 0 1 1 9.37 5.09z"/></svg>
     <span>Suporte pelo WhatsApp</span>
   </a>
+  {stock_script()}
   <script>
     const DATA = {payload};
     const IS_OFFLINE = {"true" if not online_mode else "false"};
@@ -5816,7 +5818,7 @@ def render_dashboard(data):
     }}
     function detailModalContent(item) {{
       if (activeDetailTab === 'performance') {{
-        return dailyChartBlock(item) + (item.detailScope ? aggregateFactsBlock(item) : listingFactsBlock(item));
+        return dailyChartBlock(item) + (item.detailScope ? aggregateFactsBlock(item) : listingFactsBlock(item)) + (IS_OFFLINE ? '' : '<section class="detail-block" id="listing-stock-panel"></section>');
       }}
       if (activeDetailTab === 'diagnosis') {{
         return listBlock('Leitura e confianca', detailEvidence(item))
@@ -5858,6 +5860,12 @@ def render_dashboard(data):
       document.getElementById('detailModalTabs').innerHTML = tabs.map(([key, label]) => `<button type="button" data-detail-tab="${{key}}" class="${{activeDetailTab === key ? 'active' : ''}}">${{label}}</button>`).join('');
       const modalBody = document.getElementById('detailModalBody');
       modalBody.innerHTML = `<div class="detail-grid">${{detailModalContent(item)}}</div>`;
+      if (!IS_OFFLINE && window.ListingStock) {{
+        const leaves = [];
+        const collect = row => row.children?.length ? row.children.forEach(collect) : leaves.push({{code:row.code,observation:row.listingObservation}});
+        collect(item);
+        window.ListingStock.render(document.getElementById('listing-stock-panel'),leaves,DATA.promotionApi?.csrfToken);
+      }}
       if (itemDailyPending(item) && !item._dailyFailed && !item._dailyLoading) {{
         const requestedKey = activeDetailKey;
         loadItemDaily(item).then(() => {{ if (activeDetailKey === requestedKey) renderDetailModal(); }});
@@ -5979,7 +5987,7 @@ def render_dashboard(data):
       return `<tr class="product-parent-row variation-parent-row">
         <td>${{productImageWithToggle(item, key, expanded, 'MLBU', 'mlbu')}}</td>
         <td><span class="code">${{safe(item.sku || '(sem SKU)')}}</span><div class="muted">Variação / produto</div></td>
-        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.parentId)}}</span>${{copyButton(item.parentId, 'MLBU')}}</div><div class="title">Resumo consolidado de ${{num(item.optionCount)}} condições</div></td>
+        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.parentId)}}</span>${{copyButton(item.parentId, 'MLBU')}}</div><div class="title">Resumo consolidado de ${{num(item.optionCount)}} condições</div>${{listingOfferUnderTitle(item,item.children || [])}}</td>
         <td>${{groupedAbcBadge('MLBU', accountGroupAbc.mlbu.get(String(item.detailId || '')))}}</td>
         <td class="text-cell">${{num(item.campaignCount)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div>${{campaignConfigInline(item)}}</td>
         <td class="text-cell">${{safe(item.parentId)}} · ${{num(item.optionCount)}} opcao(oes)<div class="muted">${{safe(item.catalogLabel)}}</div></td>
@@ -5994,7 +6002,7 @@ def render_dashboard(data):
       return `<tr class="product-parent-row family-parent-row">
         <td>${{productImageWithToggle(item, key, expanded, 'família', 'family')}}</td>
         <td><span class="code">${{safe(familyLabel)}}</span><div class="muted">Família do produto</div></td>
-        <td class="text-cell"><div class="copyline"><span class="code">${{safe(group.familyId)}}</span>${{copyButton(group.familyId, 'Família')}}</div><div class="title">Resumo de ${{num(variationCount)}} variação(ões) e ${{num(group.children.length)}} condição(ões)</div></td>
+        <td class="text-cell"><div class="copyline"><span class="code">${{safe(group.familyId)}}</span>${{copyButton(group.familyId, 'Família')}}</div><div class="title">Resumo de ${{num(variationCount)}} variação(ões) e ${{num(group.children.length)}} condição(ões)</div>${{listingOfferUnderTitle(item,group.children)}}</td>
         <td>${{groupedAbcBadge('FAMÍLIA', accountGroupAbc.family.get(String(group.familyId || '')))}}</td>
         <td class="text-cell">${{num(item.campaignCount)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div></td>
         <td class="text-cell">${{num(variationCount)}} MLBU(s)<div class="muted">${{num(group.children.length)}} MLB(s)</div></td>
@@ -6013,7 +6021,7 @@ def render_dashboard(data):
       return `<tr class="product-parent-row sku-parent-row">
         <td>${{productImageWithToggle(item, key, expanded, 'SKU', 'sku')}}</td>
         <td><span class="code">${{safe(item.sku)}}</span><div class="muted">SKU pai</div></td>
-        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.sku)}}</span>${{copyButton(item.sku,'SKU')}}</div><div class="title">Resumo consolidado de ${{num(children.length)}} registro(s)</div></td>
+        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.sku)}}</span>${{copyButton(item.sku,'SKU')}}</div><div class="title">Resumo consolidado de ${{num(children.length)}} registro(s)</div>${{listingOfferUnderTitle(item,children)}}</td>
         <td><span class="summary-chip">SKU PAI</span></td>
         <td class="text-cell">${{num(summary.campaignCount || 0)}} campanha(s) Ads<div class="muted">campanhas individuais preservadas</div></td>
         <td class="text-cell">${{num(familyCount)}} família(s) · ${{num(variationCount)}} MLBU(s)<div class="muted">${{num(mlbCount)}} MLB(s)</div></td>
@@ -6228,6 +6236,13 @@ def render_dashboard(data):
         return summary + details;
       }}).join('');
     }}
+    function listingOfferUnderTitle(item, children = []) {{
+      const price = currentOfferPrice(item);
+      const stock = !IS_OFFLINE && window.ListingStock
+        ? (children.length > 1 ? ['Estoque por condição — consulte em Ver leitura']
+          : window.ListingStock.describe((children[0] || item).listingObservation).slice(0,2)) : [];
+      return `<div class="listing-offer-under-title"><b>Preço: ${{price ? brl(price) : 'N/D'}}</b>${{stock.map(line=>`<small class="muted">${{safe(line)}}</small>`).join('')}}</div>`;
+    }}
     function row(item, extraClass = '') {{
       const key = detailKey(item);
       detailItems.set(key, item);
@@ -6237,8 +6252,8 @@ def render_dashboard(data):
       const tacosNote = item.salesCoverageComplete === false ? 'vendas parciais' : item.campaignRevenueAmbiguous ? 'atribuicao ambigua' : '';
       return `<tr class="main-row ${{extraClass}}">
         <td>${{productImage(item)}}</td>
-        <td><div class="copyline"><span class="code">${{safe(item.sku || '(sem SKU)')}}</span>${{copyButton(item.sku, 'SKU')}}</div><div class="muted">${{safe(skuScopeNote(item))}}</div><div class="muted">${{item.adCount ? item.adCount + ' anuncios' : ''}}</div>${{campaignMode ? '' : listingBadges(item)}}</td>
-        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.allCodes || item.code || '')}}</span>${{copyButton(item.allCodes || item.code, 'MLB')}}</div><div class="title">${{safe(campaignMode ? (item.topInvestmentLabel || item.title || '') : (item.title || ''))}}</div></td>
+        <td><div class="copyline"><span class="code">${{safe(item.sku || '(sem SKU)')}}</span>${{copyButton(item.sku, 'SKU')}}</div><div class="muted">${{safe(skuScopeNote(item))}}</div>${{item.listingObservation?.identity?.status === 'last_known' ? `<small class="muted">Identificação última conhecida: ${{safe(item.listingObservation.identity.observed_at || 'data não informada')}}</small>` : ''}}<div class="muted">${{item.adCount ? item.adCount + ' anuncios' : ''}}</div>${{campaignMode ? '' : listingBadges(item)}}</td>
+        <td class="text-cell"><div class="copyline"><span class="code">${{safe(item.allCodes || item.code || '')}}</span>${{copyButton(item.allCodes || item.code, 'MLB')}}</div><div class="title">${{safe(campaignMode ? (item.topInvestmentLabel || item.title || '') : (item.title || ''))}}</div>${{campaignMode ? '' : listingOfferUnderTitle(item)}}</td>
         <td><span class="${{abcClass(abcValue)}}">${{abcPrefix}} ${{abcValue || 'C'}}</span></td>
         <td class="text-cell">${{safe(item.campaign || item.adsCampaigns || 'Sem campanha')}}<div class="muted">${{safe(item.campaignStatus || '')}}</div>${{campaignMode ? '' : campaignConfigInline(item)}}</td>
         <td class="text-cell">${{safe(item.conditionLabel || 'Sem vinculo MLBU')}}<div class="muted">${{safe(item.catalogLabel || '')}}</div></td>
@@ -6315,7 +6330,7 @@ def render_dashboard(data):
           const values = items.map(item => item.performance7d?.[metric]?.daily?.[day]);
           return values.every(value => Number.isFinite(value) && value >= 0) ? formatted(values.reduce((a,b) => a+b, 0)) : 'N/D';
         }};
-        return `<details><summary>Conferir dias observados</summary><table><thead><tr><th>Dia</th><th>Pedidos</th><th>Peças</th></tr></thead><tbody>${{metricDays.filter(day => day >= first.date_from && day <= first.date_to && /^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$/.test(day)).map(day => `<tr><td>${{dateLabel(day)}}</td><td>${{daily('sales', day)}}</td><td>${{daily('units', day)}}</td></tr>`).join('')}}</tbody></table></details>`;
+        return `<table><thead><tr><th>Dia</th><th>Pedidos</th><th>Peças</th></tr></thead><tbody>${{metricDays.filter(day => day >= first.date_from && day <= first.date_to && /^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$/.test(day)).map(day => `<tr><td>${{dateLabel(day)}}</td><td>${{daily('sales', day)}}</td><td>${{daily('units', day)}}</td></tr>`).join('')}}</tbody></table>`;
       }}
       const context = `<div class="metrics-float-note">Atual: ${{period}}. Anterior: ${{dateLabel(first?.date_from)}} a ${{dateLabel(first?.previous_to)}}. 7 dias encerrados; America/Sao_Paulo. Independente do filtro geral.</div><div class="metrics-float-note">${{items.length}} condição(ões) de venda — MLB: ${{codes}}${{groups ? '; Família/MLBU atual: ' + groups : ''}}. Fonte: cache diário persistido; não é leitura ao vivo. Última observação: ${{escape(updated[updated.length - 1] || 'não informada')}}. Pertencimento histórico não comprovado pelos metadados atuais.</div>`;
       const tip = `<strong>Em comparação ao período anterior:</strong><div class="metrics-float-grid"><span></span><span class="muted">Anterior</span><span class="muted">Atual</span><span class="muted">Diferença</span><span class="muted">Variação</span>${{tipRow('Pedidos', sales, priorSales)}}${{tipRow('Peças', units, priorUnits)}}${{tipRow('Visitas', visits, priorVisits)}}${{tipRow('Conversão', conversion, priorConversion, true)}}</div>${{context}}${{dailyComparison()}}<div class="metrics-float-note">Pedidos não são peças. Soma por MLB não é total de pedidos únicos da conta. Conversão = pedidos ÷ visitas, não visitantes únicos. Variação da conversão em pontos percentuais. N/D indica fonte ou histórico incompleto. Comparação com o Mercado Livre não reconciliada quando identidade, datas ou métrica diferirem. Limites horários e critérios de cancelamento/devolução da tela Mercado Livre não comprovados por esta leitura diária.</div>`;
@@ -6323,7 +6338,7 @@ def render_dashboard(data):
         <span>Peças 7d: <b>${{units === null ? 'N/D' : formatted(units)}}</b>${{trend(units, priorUnits)}}</span>
         <span>Visitas: <b>${{visits === null ? 'N/D' : formatted(visits)}}</b>${{trend(visits, priorVisits)}}</span>
         <span>Conversão: <b>${{conversion === null ? 'N/D' : formatted(conversion) + '%'}}</b>${{trend(conversion, priorConversion, true)}}</span>
-        <small>${{period}} · dias encerrados<br>Independente do filtro geral</small><details class="metrics-7d-scope"><summary>Datas, condições e fonte</summary>${{tip}}</details></div>`;
+        <small>${{period}} · dias encerrados<br>Independente do filtro geral</small></div>`;
     }}
     let metricsFloat = null, metricsAnchor = null;
     function hideMetricsFloat() {{
@@ -6358,6 +6373,12 @@ def render_dashboard(data):
     window.addEventListener('scroll', hideMetricsFloat, true);
     window.addEventListener('resize', hideMetricsFloat);
     function renderTable() {{
+      if (!IS_OFFLINE && window.ListingStock) {{
+        const observations=[];
+        const visit=row=>{{observations.push(row.listingObservation);(row.children||[]).forEach(visit);}};
+        for(const key of ['items','skuAds','campaignAds']) (DATA[key]||[]).forEach(visit);
+        window.ListingStock.watchExpiry('main-table',observations,renderTable);
+      }}
       renderAlerts();
       detailItems.clear();
       const q = document.getElementById('search').value.toLowerCase();
@@ -6642,6 +6663,14 @@ def render_dashboard(data):
     }});
     document.addEventListener('keydown', event => {{
       if (event.key === 'Escape' && activeDetailKey) closeDetailModal();
+    }});
+    document.addEventListener('listing-observation-updated', event => {{
+      const update = row => {{
+        if (row.code === event.detail.code) window.ListingStock.applyIdentity(row,event.detail.observation);
+        (row.children || []).forEach(update);
+      }};
+      for (const key of ['items','skuAds','campaignAds']) (DATA[key] || []).forEach(update);
+      renderTable();
     }});
     renderKpis(); activateAccountDailyChart(); renderAbc(); renderAlerts(); renderTable(); renderOnlineBeta(); loadFinanceProfile(); loadPromotionBulkJobs();
     try {{
