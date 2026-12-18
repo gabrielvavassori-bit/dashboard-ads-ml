@@ -1788,6 +1788,7 @@ class HTTPRouteTests(unittest.TestCase):
             conn.close()
         class UnavailableAgent(BaseHTTPRequestHandler):
             def do_GET(self):
+                self.server.request_paths.append(self.path)
                 raw = b'{"ok":false,"error":"synthetic_upstream_unavailable"}'
                 self.send_response(503)
                 self.send_header("Content-Type", "application/json")
@@ -1800,6 +1801,7 @@ class HTTPRouteTests(unittest.TestCase):
 
         # Unconfigured HTTP fixtures must never reach the production agent.
         cls.agent = ThreadingHTTPServer(("127.0.0.1", 0), UnavailableAgent)
+        cls.agent.request_paths = []
         cls.agent_thread = threading.Thread(target=cls.agent.serve_forever, daemon=True)
         cls.agent_thread.start()
         cls.agent_base_patch = patch.object(app, "AGENTE_ML_BASE_URL", f"http://127.0.0.1:{cls.agent.server_port}")
@@ -2189,6 +2191,30 @@ class HTTPRouteTests(unittest.TestCase):
             admin_page = response.read().decode()
         self.assertIn("Uso (30 dias UTC)", admin_page)
         self.assertIn("<b>Offline:</b> 1", admin_page)
+
+    def test_sales_only_upload_accepts_omitted_ads(self):
+        from test_sales_only import sales_workbook
+        user_id, cookie = self._login_cookie("sales-only-upload@example.com")
+        db.upsert_user_ml_link(user_id, "sales-only-owned", ml_user_id="sales-only-owned-id")
+        boundary = b"sales-only-boundary"
+        body = (b"--" + boundary + b'\r\nContent-Disposition: form-data; name="sales"; filename="sales.xlsx"\r\n'
+                b"Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+                + sales_workbook() + b"\r\n--" + boundary + b"--\r\n")
+        request = Request(f"{self.base_url}/gerar", data=body,
+                          headers={"Content-Type": "multipart/form-data; boundary=sales-only-boundary", "Cookie": cookie}, method="POST")
+        before_requests = len(self.agent.request_paths)
+        with urlopen(request, timeout=10) as response:
+            output = response.read().decode()
+            self.assertEqual(response.status, 200)
+        self.assertEqual(len(self.agent.request_paths), before_requests)
+        self.assertIn("Somente vendas", output)
+        self.assertIn("ORDER-A", output)
+        self.assertIn("Publicidade não enviada", output)
+        with urlopen(Request(self.base_url + "/", headers={"Cookie": cookie}), timeout=5) as response:
+            form = response.read().decode()
+        ads_input = form.split('name="ads"', 1)[1].split('>', 1)[0]
+        self.assertNotIn("required", ads_input)
+        self.assertEqual(db.usage_stats_for_users([user_id])[user_id]["offline_30d"], 1)
 
     def test_rejected_offline_upload_does_not_count_usage(self):
         user_id, cookie = self._login_cookie("usage-rejected-105@example.com")

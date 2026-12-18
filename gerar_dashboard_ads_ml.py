@@ -1245,6 +1245,9 @@ def aggregate_by_campaign(items):
 
 
 def build_data(sales_file=SALES_FILE, ads_file=ADS_FILE):
+    if ads_file is None:
+        from sales_only import build_sales_only_data
+        return build_sales_only_data(sales_file)
     ads_sheet = find_sheet_name(ads_file, "Relatório Anúncios patrocinados", contains=("relat", "patrocin"))
     client_name = detect_client_name(sales_file)
     ads_rows = read_sheet(ads_file, ads_sheet)
@@ -1738,6 +1741,9 @@ def _compact_dashboard_transport(data):
 
 
 def render_dashboard(data):
+    if (data.get('meta') or {}).get('salesOnly'):
+        from sales_only import render_sales_only_dashboard
+        return render_sales_only_dashboard(data)
     from certified_comparison_ui import CERTIFIED_COMPARISON_WATCH_JS
     payload = json.dumps(_compact_dashboard_transport(data), ensure_ascii=False)
     logo_uri = logo_data_uri()
