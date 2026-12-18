@@ -11,7 +11,7 @@ from sales_only import ADS_FIELDS
 def sales_workbook(rows=None):
     header = (6,{1:'N.º de venda',2:'Data de venda',3:'SKU',4:'# de anúncio',5:'Unidades',
             6:'Receita por produtos (BRL)',7:'Título do anúncio',8:'Preço unitário de venda do anúncio (BRL)',
-            9:'Estado',10:'Pacote de diversos produtos'})
+            9:'Estado',10:'Pacote de diversos produtos',11:'Venda por publicidade'})
     if rows is None:
         rows = [
         (7,{1:'ORDER-A',2:'1 de dezembro de 2026 09:00 hs.',3:'A',4:'MLB1',5:'2',6:'40',7:'Produto A',8:'20',9:'Entregue'}),
