@@ -107,3 +107,13 @@ class SalesOnlyControlsTests(unittest.TestCase):
         self.page.get_by_role('button', name='Ordenar por Ticket médio por pedido', exact=True).click()
         self.assertIn('MLB1', self.page.locator('#productRows tr').first.inner_text())
         self.assertEqual(self.errors, [])
+
+    def test_unknown_ad_flag_stays_last_in_both_sort_directions(self):
+        rows = [(7,{1:'KNOWN',2:'1 de dezembro de 2026 09:00 hs.',3:'A',4:'MLB1',5:'1',6:'10',7:'A',8:'10',11:'Sim'}),
+                (8,{1:'UNKNOWN',2:'2 de dezembro de 2026 09:00 hs.',3:'B',4:'MLB2',5:'1',6:'10',7:'B',8:'10'})]
+        self.open_rows(rows)
+        self.page.get_by_role('button', name='Pedidos', exact=True).click()
+        control = self.page.get_by_role('button', name='Ordenar por Marcada como publicidade no XLSX', exact=True)
+        for _ in range(2):
+            control.click()
+            self.assertEqual(self.page.locator('#orderRows tr').first.locator('td').first.inner_text(), 'KNOWN')

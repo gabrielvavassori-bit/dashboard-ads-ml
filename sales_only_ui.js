@@ -19,6 +19,7 @@ const columns = {
 
 function sortValue(row, key) {
     if (key === 'productRevenue' && row.salesRevenueComplete === false) return null;
+    if (key === 'adsReported' && row.adsReported !== true) return null;
     const value = row[key];
     return value === '' || value === undefined ? null : value;
 }
