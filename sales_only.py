@@ -62,6 +62,8 @@ def build_sales_only_data(sales_file):
         cumulative+=item['productRevenue']
         item['revenueShare']=item['productRevenue']/revenue if revenue else 0
         item['cumulativeShare']=cumulative/revenue if revenue else 0
+        if not item['salesRevenueComplete']:
+            item.update(abcCode=None,revenueShare=None,cumulativeShare=None)
         item['avgSalePrice']=item['productRevenue']/item['units'] if item['units'] and item['salesRevenueComplete'] else None
         item.update({field:None for field in ADS_FIELDS})
         item.update(campaign=None,campaignStatus='Não informado',adsCtrAvailable=False,adsCvrAvailable=False)
@@ -72,8 +74,18 @@ def build_sales_only_data(sales_file):
           'avgSalePrice':revenue/units if units and not audit['salesRowsWithoutRevenue'] else None,
           **{field:None for field in ADS_FIELDS}}
     daily=[row for row in account_series(items) if row['date'] in product_dates]
+    daily_order_ids={}
+    days_missing_order_id=set()
+    for order in orders:
+        day=order['date'][:10]
+        if order['orderId']:
+            daily_order_ids.setdefault(day,set()).add(order['orderId'])
+        else:
+            days_missing_order_id.add(day)
     for row in daily:
         row.update({field:None for field in ADS_FIELDS})
+        row['orders']=None if row['date'] in days_missing_order_id else len(daily_order_ids.get(row['date'],()))
+        row['availableMetrics']['orders']=row['orders'] is not None
     return {'meta':{'salesOnly':True,'adsProvided':False,'period':{'dateFrom':start,'dateTo':end,
                     'source':'observed_sales_rows'},'offlineImport':audit},
             'kpis':kpis,'items':items,'orders':orders,'accountDailySeries':daily}
@@ -97,7 +109,7 @@ def render_sales_only_dashboard(data):
 <div class="kpis" id="kpis"></div><div class="notice" id="gaps" hidden></div>
 <nav class="tabs" aria-label="Visões"><button class="active" data-tab="products">Operacional</button><button data-tab="abc">Curva ABC</button><button data-tab="orders">Pedidos</button></nav>
 <section id="products"><h2>Vendas por produto / anúncio</h2><input id="productSearch" aria-label="Buscar produto" placeholder="Buscar por SKU, MLB ou título"><div class="scroll"><table><thead><tr><th>SKU</th><th>Anúncio / produto</th><th>ABC</th><th>Pedidos por anúncio</th><th>Unidades</th><th>Receita bruta</th><th>Preço médio por unidade</th></tr></thead><tbody id="productRows"></tbody></table></div><div class="pager" id="productPager"></div><small class="muted">SKU é referência quando há mais de um SKU no mesmo MLB. Pedidos por anúncio não devem ser somados como pedidos únicos da conta.</small><h2>Vendas por dia observado</h2><div class="chart" id="dailyChart"></div></section>
-<section id="abc" hidden><h2>Curva ABC por faturamento</h2><p>Itens ordenados por receita bruta conhecida. Faixas de participação acumulada: A até 80%, B até 95%, C restante; o item que cruza o limite fica na faixa iniciada.</p><div class="scroll"><table><thead><tr><th>Classe</th><th>SKU / MLB</th><th>Produto</th><th>Receita bruta</th><th>Participação</th><th>Acumulado</th></tr></thead><tbody id="abcRows"></tbody></table></div><div class="pager" id="abcPager"></div></section>
+<section id="abc" hidden><h2>Curva ABC por faturamento</h2><p>Itens ordenados por receita bruta conhecida. Faixas de participação acumulada: A até 80%, B até 95%, C restante; o item que cruza o limite fica na faixa iniciada. Quando há receita ausente, a classificação dos valores conhecidos é provisória; produto com receita incompleta fica N/D.</p><div class="scroll"><table><thead><tr><th>Classe</th><th>SKU / MLB</th><th>Produto</th><th>Receita bruta</th><th>Participação</th><th>Acumulado</th></tr></thead><tbody id="abcRows"></tbody></table></div><div class="pager" id="abcPager"></div></section>
 <section id="orders" hidden><h2>Linhas dos pedidos</h2><input id="orderSearch" aria-label="Buscar pedido" placeholder="Buscar pedido, SKU, MLB ou título"><p class="muted">Dados por linha do arquivo. Pacotes podem registrar a receita apenas na linha do pacote: valor ausente nesta linha não é zero. A receita por produto usa somente a conciliação comprovada do importador.</p><div class="scroll"><table><thead><tr><th>Pedido</th><th>Data</th><th>SKU / MLB</th><th>Produto</th><th>Estado</th><th>Unidades</th><th>Receita informada na linha</th><th>Marcada como publicidade no XLSX</th></tr></thead><tbody id="orderRows"></tbody></table></div><div class="pager" id="orderPager"></div></section>
 <section><h2>Métricas de publicidade</h2><div class="ads" id="ads"></div><p class="muted">Sem recomendações de Ads, campanhas, classificação orgânica ou estimativas de publicidade. Para habilitar essas leituras, faça uma nova análise enviando também o relatório de publicidade.</p></section></main>
 <script id="sales-only-data" type="application/json">__PAYLOAD__</script><script>
@@ -114,7 +126,19 @@ if(a.unallocatedRevenueRows||a.salesRowsWithoutRevenue){const g=document.getElem
 document.getElementById('ads').innerHTML=['Receita Ads','Investimento Ads','ROAS','TACOS','CPC','CTR','Conversão Ads','Impressões','Cliques','Receita orgânica'].map(label=>'<div>'+label+'<b><small>Não informado</small></b></div>').join('');
 const states={product:0,abc:0,order:0};
 function paint(kind,rows,format){const size=100,last=Math.max(0,Math.ceil(rows.length/size)-1);states[kind]=Math.min(states[kind],last);document.getElementById(kind+'Rows').innerHTML=rows.slice(states[kind]*size,(states[kind]+1)*size).map(format).join('')||'<tr><td colspan="8">Nenhum registro neste filtro.</td></tr>';const pager=document.getElementById(kind+'Pager');pager.replaceChildren();for(const [label,step] of [['Anterior',-1],['Próxima',1]]){const b=document.createElement('button');b.textContent=label;b.disabled=step<0?states[kind]===0:states[kind]===last;b.onclick=()=>{states[kind]+=step;draw()};pager.appendChild(b)}const count=document.createElement('span');count.textContent=rows.length+' registros · página '+(states[kind]+1)+' de '+(last+1);pager.appendChild(count);}
-function draw(){const q=document.getElementById('productSearch').value.toLocaleLowerCase('pt-BR'),o=document.getElementById('orderSearch').value.toLocaleLowerCase('pt-BR');const items=DATA.items.filter(r=>[r.code,r.sku,r.title].join(' ').toLocaleLowerCase('pt-BR').includes(q));paint('product',items,r=>'<tr><td>'+esc(r.sku||'(sem SKU)')+'</td><td class="title">'+esc(r.code)+'<small>'+esc(r.title)+'</small></td><td><span class="badge '+r.abcCode+'">'+r.abcCode+'</span></td><td class="num">'+num(r.orders)+'</td><td class="num">'+num(r.units)+'</td><td class="num">'+money(r.productRevenue)+(r.salesRevenueComplete===false?' · parcial':'')+'</td><td class="num">'+money(r.avgSalePrice)+'</td></tr>');paint('abc',DATA.items,r=>'<tr><td><span class="badge '+r.abcCode+'">'+r.abcCode+'</span></td><td>'+esc(r.sku)+'<small>'+esc(r.code)+'</small></td><td class="title">'+esc(r.title)+'</td><td class="num">'+money(r.productRevenue)+'</td><td>'+pct(r.revenueShare)+'</td><td>'+pct(r.cumulativeShare)+' <span class="bar"><i style="width:'+Math.min(100,100*r.cumulativeShare)+'%"></i></span></td></tr>');paint('order',DATA.orders.filter(r=>[r.orderId,r.code,r.sku,r.title].join(' ').toLocaleLowerCase('pt-BR').includes(o)),r=>'<tr><td>'+esc(r.orderId||'Não informado')+'</td><td>'+date(r.date)+'</td><td>'+esc(r.sku)+'<small>'+esc(r.code)+'</small></td><td class="title">'+esc(r.title)+'</td><td>'+esc(r.status)+'</td><td class="num">'+num(r.units)+'</td><td class="num">'+money(r.revenue)+'</td><td>'+(r.adsReported?'Sim, conforme arquivo':'Não informado')+'</td></tr>');}
+const revenueCell=row=>row.salesRevenueComplete===false
+    ? (row.productRevenue>0?money(row.productRevenue)+' · parcial':'Não informado')
+    : money(row.productRevenue);
+const abcBadge=row=>'<span class="badge '+(row.abcCode||'')+'">'+(row.abcCode||'N/D')+'</span>';
+function draw(){
+    const productQuery=document.getElementById('productSearch').value.toLocaleLowerCase('pt-BR');
+    const orderQuery=document.getElementById('orderSearch').value.toLocaleLowerCase('pt-BR');
+    const items=DATA.items.filter(row=>[row.code,row.sku,row.title].join(' ').toLocaleLowerCase('pt-BR').includes(productQuery));
+    paint('product',items,row=>'<tr><td>'+esc(row.sku||'(sem SKU)')+'</td><td class="title">'+esc(row.code)+'<small>'+esc(row.title)+'</small></td><td>'+abcBadge(row)+'</td><td class="num">'+num(row.orders)+'</td><td class="num">'+num(row.units)+'</td><td class="num">'+revenueCell(row)+'</td><td class="num">'+money(row.avgSalePrice)+'</td></tr>');
+    paint('abc',DATA.items,row=>'<tr><td>'+abcBadge(row)+'</td><td>'+esc(row.sku)+'<small>'+esc(row.code)+'</small></td><td class="title">'+esc(row.title)+'</td><td class="num">'+revenueCell(row)+'</td><td>'+pct(row.revenueShare)+'</td><td>'+pct(row.cumulativeShare)+(Number.isFinite(row.cumulativeShare)?' <span class="bar"><i style="width:'+Math.min(100,100*row.cumulativeShare)+'%"></i></span>':'')+'</td></tr>');
+    const orders=DATA.orders.filter(row=>[row.orderId,row.code,row.sku,row.title].join(' ').toLocaleLowerCase('pt-BR').includes(orderQuery));
+    paint('order',orders,row=>'<tr><td>'+esc(row.orderId||'Não informado')+'</td><td>'+date(row.date)+'</td><td>'+esc(row.sku)+'<small>'+esc(row.code)+'</small></td><td class="title">'+esc(row.title)+'</td><td>'+esc(row.status)+'</td><td class="num">'+num(row.units)+'</td><td class="num">'+money(row.revenue)+'</td><td>'+(row.adsReported?'Sim, conforme arquivo':'Não informado')+'</td></tr>');
+}
 for(const id of ['productSearch','orderSearch'])document.getElementById(id).addEventListener('input',()=>{states.product=states.order=0;draw()});
 document.querySelectorAll('[data-tab]').forEach(button=>button.onclick=()=>{document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b===button));for(const id of ['products','abc','orders'])document.getElementById(id).hidden=id!==button.dataset.tab;});
 const series=DATA.accountDailySeries,max=Math.max(1,...series.map(r=>r.revenue||0));document.getElementById('dailyChart').innerHTML='<svg viewBox="0 0 1100 210" role="img" aria-label="Receita por dia observado">'+series.map((r,i)=>{const x=40+i*1040/series.length,h=Number.isFinite(r.revenue)?140*r.revenue/max:0;return '<rect x="'+x+'" y="'+(160-h)+'" width="'+Math.max(1,900/series.length)+'" height="'+Math.max(1,h)+'" fill="'+(Number.isFinite(r.revenue)?'#b7a1e7':'#d9e1ec')+'"><title>'+esc(r.date)+': '+money(r.revenue)+'</title></rect>'+(i%Math.max(1,Math.floor(series.length/7))===0?'<text x="'+x+'" y="190">'+esc(r.date.slice(8)+'/'+r.date.slice(5,7))+'</text>':'');}).join('')+'</svg><small class="muted">Somente datas com linhas no arquivo. Ausência de registros não comprova venda zero.</small>';

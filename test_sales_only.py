@@ -85,6 +85,23 @@ class SalesOnlyTests(unittest.TestCase):
         self.assertEqual(data['items'][0]['abcCode'], 'A')
         self.assertEqual(data['orders'][0]['revenue'], 0)
 
+    def test_account_daily_orders_deduplicate_across_products(self):
+        stamp = '1 de dezembro de 2026 09:00 hs.'
+        rows = [(7,{1:'ORDER',2:stamp,3:'A',4:'MLB1',5:'2',6:'40',7:'A',8:'20'}),
+                (8,{1:'ORDER',2:stamp,3:'B',4:'MLB2',5:'1',6:'10',7:'B',8:'10'})]
+        data = self.build(sales_workbook(rows))
+        self.assertEqual(data['kpis']['orders'], 1)
+        self.assertEqual(data['accountDailySeries'][0]['orders'], 1)
+
+    def test_abc_does_not_classify_missing_revenue_as_zero_contribution(self):
+        stamp = '1 de dezembro de 2026 09:00 hs.'
+        rows = [(7,{1:'ONE',2:stamp,3:'A',4:'MLB1',5:'1',6:'10',7:'A',8:'10'}),
+                (8,{1:'TWO',2:stamp,3:'B',4:'MLB2',5:'1',7:'B',8:'10'})]
+        data = self.build(sales_workbook(rows))
+        missing = next(item for item in data['items'] if item['code'] == 'MLB2')
+        for field in ('abcCode', 'revenueShare', 'cumulativeShare'):
+            self.assertIsNone(missing[field], field)
+
     def test_invalid_supplied_ads_never_silently_becomes_sales_only(self):
         with tempfile.TemporaryDirectory() as folder:
             sales = Path(folder) / 'sales.xlsx'

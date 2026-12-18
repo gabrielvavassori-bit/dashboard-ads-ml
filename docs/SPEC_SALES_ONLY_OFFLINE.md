@@ -15,6 +15,9 @@ Nenhum arquivo de cliente e versionado ou mantido apos a requisicao.
   Sem Ads nao aplicar corte de periodo publicitario. Dias sem linhas nao certificam zero.
 - Reusar validacao de cabecalho e conciliacao de pacotes do importador existente;
   receita ausente continua lacuna e receita sem MLB nao e distribuida arbitrariamente.
+  ABC de produto com receita incompleta fica N/D; classificacoes conhecidas sao
+  provisorias enquanto houver lacunas. Pedidos diarios sao unicos na conta/data,
+  nao a soma das contagens por produto.
 - Ads ausentes: valores `null` no contrato e `Nao informado` na interface.
   Nao inferir gasto zero, receita organica, campanha inativa ou recomendacao publicitaria.
 - Dois arquivos: manter o caminho existente e corte exato do periodo Ads.
@@ -36,6 +39,11 @@ de pedidos acessiveis por paginacao, ABC no navegador, ausencia de erros JS,
 dados de Ads nao informados e SHA-256 da origem inalterado. Comparacao diferencial
 com a base: payload de dois arquivos identico usando os XLSX fornecidos.
 Esta prova local nao substitui verificacao da revisao publicada no Render.
+Suite geral: 495 testes passaram. Protecoes relacionadas: guard exit 0.
+Revisao em dois eixos: nenhum desvio normativo confirmado; dois problemas de
+especificacao reproduzidos (ABC sem receita e duplicacao diaria de pedido), corrigidos
+com testes vermelho/verde. Os 10 testes do novo modo passaram apos essas correcoes.
+Mutacao isolada que trocou null por zero foi rejeitada e restauracao passou.
 
 ## Publicacao e reversao
 
