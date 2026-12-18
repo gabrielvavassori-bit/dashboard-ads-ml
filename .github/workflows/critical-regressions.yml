@@ -43,6 +43,7 @@ jobs:
           test_offline_import.py
           test_offline_history.py
           test_sales_only.py
+          test_sales_only_controls.py
           test_integrations.HTTPRouteTests.test_sales_only_upload_accepts_omitted_ads
           test_listing_performance_units.py
       - name: REGRESSION-001 Catalog Full financial preflight
