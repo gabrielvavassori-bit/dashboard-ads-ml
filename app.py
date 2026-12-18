@@ -4977,7 +4977,7 @@ class Handler(BaseHTTPRequestHandler):
                 400,
             )
             return
-        if "sales" not in files or "ads" not in files:
+        if "sales" not in files:
             link = db.get_active_ml_link_for_user(user["id"])
             linked_name = link["official_store"] or link["nickname"] or link["client_id"] if link else ""
             _send_html(
@@ -4985,7 +4985,7 @@ class Handler(BaseHTTPRequestHandler):
                 templates.render_app_shell(
                     user["name"] or user["email"],
                     APP_VERSION,
-                    "Envie os dois arquivos: planilha de vendas e relatorio de publicidade.",
+                    "Envie a planilha de vendas. O relatorio de publicidade e opcional.",
                     linked_client_name=linked_name,
                     sales_enabled=_sales_access_allowed(user),
                     offline_only=_offline_only_user(user),
@@ -4998,13 +4998,14 @@ class Handler(BaseHTTPRequestHandler):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = pathlib.Path(tmp)
                 sales_path = tmp_path / "vendas.xlsx"
-                ads_path = tmp_path / "ads.xlsx"
+                ads_path = tmp_path / "ads.xlsx" if "ads" in files else None
                 sales_path.write_bytes(files["sales"])
-                ads_path.write_bytes(files["ads"])
+                if ads_path is not None:
+                    ads_path.write_bytes(files["ads"])
                 try:
                     dashboard_data = build_data(sales_path, ads_path)
                     link = db.get_active_ml_link_for_user(user["id"])
-                    if not _offline_only_user(user) and link and (link["client_id"] or "").strip():
+                    if ads_path is not None and not _offline_only_user(user) and link and (link["client_id"] or "").strip():
                         dashboard_data["onlineBeta"] = _build_online_beta_payload(
                             dashboard_data,
                             client=(link["client_id"] or "").strip(),

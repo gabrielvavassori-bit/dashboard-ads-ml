@@ -280,7 +280,7 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
       </div>
     </div>
 
-    <p>Envie a planilha de vendas do Mercado Livre e o relatorio de publicidade. O dashboard sera gerado na hora, sem alterar seus arquivos.</p>
+    <p>Envie a planilha de vendas do Mercado Livre. O relatorio de publicidade e opcional. O dashboard sera gerado na hora, sem alterar seus arquivos.</p>
     {err_html}
     {linked_html}
     {beta_warning}
@@ -288,7 +288,7 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
       {online_cards}
       <div class="mode-card">
         <h3>Modo offline</h3>
-        <p>Use dois XLSX: vendas + publicidade. Ideal para validacao manual, comparacao e cenarios sem conta vinculada.</p>
+        <p>Use o XLSX de vendas para analisar produtos, pedidos e Curva ABC. Inclua a publicidade se quiser tambem as metricas de Ads.</p>
         <a class="secondary" href="#offline-form">Usar uploads offline</a>
       </div>
     </div>
@@ -297,14 +297,14 @@ def render_app_shell(user_name: str, version: str, error: str = "", linked_clien
       <input type="file" name="sales" accept=".xlsx" required class="upload">
       <div class="hint">Use o arquivo baixado direto do Mercado Livre. Se ele ja tiver abas consolidadas, o app aproveita automaticamente.</div>
 
-      <label>2. Relatorio de publicidade</label>
-      <input type="file" name="ads" accept=".xlsx" required class="upload">
-      <div class="hint">Exemplo: arquivo com aba <b>Relatorio Anuncios patrocinados</b>.</div>
+      <label>2. Relatorio de publicidade (opcional)</label>
+      <input type="file" name="ads" accept=".xlsx" class="upload">
+      <div class="hint">Sem este arquivo, as metricas de Ads aparecem como Nao informado. Exemplo: arquivo com aba <b>Relatorio Anuncios patrocinados</b>.</div>
 
       <button type="submit">Gerar dashboard</button>
     </form>
     <div class="box">
-      Cada arquivo pode ter ate 20 MB. Esta versao usa duas paginas internas: Operacional e Curva ABC.
+      Cada arquivo pode ter ate 20 MB. Somente vendas: Operacional, Curva ABC e Pedidos. Com publicidade: painel completo de Ads.
     </div>
     """
     return _layout("Painel", body, extra_head)
@@ -457,7 +457,7 @@ def render_error_page(message: str, traceback_text: str = "") -> str:
     tb = f'<pre style="white-space:pre-wrap;background:#f5f7fb;border:1px solid #d9e1ec;padding:12px;border-radius:8px;font-size:12px;color:#475467">{_html.escape(traceback_text)}</pre>' if traceback_text else ""
     body = f"""
     <h1>Nao consegui gerar o dashboard</h1>
-    <p>Confira se voce enviou a planilha de vendas do Mercado Livre e o relatorio de publicidade correto.</p>
+    <p>Confira a planilha de vendas do Mercado Livre e, se enviado, o relatorio de publicidade.</p>
     <div class="alert err">{_html.escape(message)}</div>
     {tb}
     <p><a href="/">Voltar para o painel</a></p>
